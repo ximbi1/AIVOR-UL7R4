@@ -1,5 +1,3 @@
-use jpeg_encoder::{ColorType, Encoder};
-
 pub const WIDTH: usize = 64;
 pub const HEIGHT: usize = 48;
 pub const FRAME_BYTES: usize = WIDTH * HEIGHT * 3;
@@ -20,75 +18,31 @@ pub fn capture() -> Vec<u8> {
     pixels
 }
 
-#[derive(Clone, Copy)]
-pub struct Region {
-    pub x: usize,
-    pub y: usize,
-    pub width: usize,
-    pub height: usize,
-}
-
-impl Region {
-    pub const FULL: Self = Self {
-        x: 0,
-        y: 0,
-        width: WIDTH,
-        height: HEIGHT,
-    };
-
-    pub fn from_wire(values: [u64; 4]) -> Option<Self> {
-        let [x, y, width, height] = values.map(|n| usize::try_from(n).ok());
-        let region = Self {
-            x: x?,
-            y: y?,
-            width: width?,
-            height: height?,
-        };
-        (region.width > 0
-            && region.height > 0
-            && region.x.checked_add(region.width)? <= WIDTH
-            && region.y.checked_add(region.height)? <= HEIGHT)
-            .then_some(region)
-    }
-
-    pub fn jpeg(self, pixels: &[u8]) -> Result<Vec<u8>, jpeg_encoder::EncodingError> {
-        let mut cropped = Vec::with_capacity(self.width * self.height * 3);
-        for y in self.y..self.y + self.height {
-            let start = (y * WIDTH + self.x) * 3;
-            cropped.extend_from_slice(&pixels[start..start + self.width * 3]);
-        }
-        let mut jpeg = Vec::new();
-        Encoder::new(&mut jpeg, 85).encode(
-            &cropped,
-            self.width as u16,
-            self.height as u16,
-            ColorType::Rgb,
-        )?;
-        Ok(jpeg)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::Region;
 
     #[test]
     fn fixture_and_crops_are_deterministic() {
         let pixels = capture();
         assert_eq!(pixels.len(), FRAME_BYTES);
         assert_eq!(pixels, capture());
-        let image = Region::FULL.jpeg(&pixels).unwrap();
-        assert_eq!(image, Region::FULL.jpeg(&capture()).unwrap());
+        let image = Region::FULL.jpeg(&pixels, WIDTH).unwrap();
+        assert_eq!(image, Region::FULL.jpeg(&capture(), WIDTH).unwrap());
         assert_eq!(&image[..2], &[0xff, 0xd8]);
-        let left = Region::from_wire([0, 0, 16, 16]).unwrap();
-        let right = Region::from_wire([48, 0, 16, 16]).unwrap();
-        assert_ne!(left.jpeg(&pixels).unwrap(), right.jpeg(&pixels).unwrap());
+        let left = Region::from_wire([0, 0, 16, 16], WIDTH, HEIGHT).unwrap();
+        let right = Region::from_wire([48, 0, 16, 16], WIDTH, HEIGHT).unwrap();
+        assert_ne!(
+            left.jpeg(&pixels, WIDTH).unwrap(),
+            right.jpeg(&pixels, WIDTH).unwrap()
+        );
     }
 
     #[test]
     fn rejects_empty_out_of_bounds_and_overflowing_rectangles() {
         for region in [[0, 0, 0, 1], [64, 0, 1, 1], [1, 0, u64::MAX, 1]] {
-            assert!(Region::from_wire(region).is_none());
+            assert!(Region::from_wire(region, WIDTH, HEIGHT).is_none());
         }
     }
 }

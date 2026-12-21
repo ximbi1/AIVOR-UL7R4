@@ -2,6 +2,7 @@ use std::{
     fs::{self, DirBuilder},
     io,
     mem::{MaybeUninit, size_of},
+    net::Shutdown,
     os::{
         fd::AsRawFd,
         unix::{
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    fixture::{self, Region},
+    capture::{Backend, Region},
     state::{Role, State, Ticket},
     wire::{self, Incoming},
 };
@@ -31,14 +32,28 @@ const MAX_CONNECTIONS: usize = 5;
 const MAX_OBSERVERS: usize = MAX_CONNECTIONS - 1;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
 struct Service {
-    state: Mutex<State>,
-    capture: Mutex<()>,
+    state: Arc<Mutex<State>>,
+    backend: Arc<Mutex<Backend>>,
+    backend_name: &'static str,
     connections: AtomicUsize,
     observers: AtomicUsize,
     #[cfg(test)]
     capture_gate: Mutex<Option<CaptureGate>>,
+}
+
+impl Service {
+    fn new(backend: Backend) -> Self {
+        Self {
+            state: Arc::default(),
+            backend_name: backend.name(),
+            backend: Arc::new(Mutex::new(backend)),
+            connections: AtomicUsize::new(0),
+            observers: AtomicUsize::new(0),
+            #[cfg(test)]
+            capture_gate: Mutex::new(None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -81,9 +96,9 @@ impl Drop for SocketPath {
     }
 }
 
-pub fn serve(path: &Path, secret: [u8; 64]) -> io::Result<()> {
+pub fn serve(path: &Path, secret: [u8; 64], backend: Backend) -> io::Result<()> {
     let (listener, _socket_path) = listen(path)?;
-    let service = Arc::new(Service::default());
+    let service = Arc::new(Service::new(backend));
     let secret = Arc::new(secret);
     loop {
         service.state.lock().unwrap().expire(Instant::now());
@@ -226,6 +241,7 @@ fn session(mut socket: UnixStream, service: &Service, secret: &[u8; 64]) -> io::
     };
     let session_id = service.state.lock().unwrap().open(role)?;
     let result = run_session(&mut socket, service, role, &session_id, &id);
+    let _ = socket.shutdown(Shutdown::Both);
     service.state.lock().unwrap().close(&session_id);
     result
 }
@@ -285,6 +301,10 @@ fn failure(id: &Value, session_id: Option<&str>, code: &str) -> Value {
         "BAD_FRAME" => ("Invalid length prefix or JSON.", false),
         "BAD_REQUEST" => ("Invalid fields or operation.", false),
         "UNAUTHORIZED" => ("This connection cannot use that role or operation.", false),
+        "CAPTURE_UNAVAILABLE" => (
+            "The selected window is unavailable or has not repainted.",
+            true,
+        ),
         "CAPTURE_NOT_AUTHORIZED" => ("Capture requires an active grant on this session.", false),
         "SESSION_UNAVAILABLE" => ("Observer session unavailable.", false),
         "FRAME_UNAVAILABLE" => ("Frame unavailable in this session.", false),
@@ -310,7 +330,7 @@ fn run_session(
 ) -> io::Result<()> {
     wire::write(
         socket,
-        &success(hello_id, sid, json!({ "backend": "fixture" })),
+        &success(hello_id, sid, json!({ "backend": service.backend_name })),
     )?;
     while let Some(request) = next(socket, IDLE_TIMEOUT, Some(sid))? {
         let id = request_id(&request);
@@ -348,12 +368,12 @@ fn run_session(
                     socket,
                     &id,
                     sid,
-                    Ok(json!({ "available": true, "backend": "fixture",
+                    Ok(json!({ "available": true, "backend": service.backend_name,
                     "captureSupported": true, "captureAuthorized": authorized,
                     "actuationSupported": false, "actuationAuthorized": false })),
                 )?;
             }
-            Some("observe") if object(params, &[]) => match observe(service, sid) {
+            Some("observe") if object(params, &[]) => match observe(service, sid, socket) {
                 Ok(media) => publish(socket, service, &id, sid, media)?,
                 Err(code) => reply(socket, &id, sid, Err(code))?,
             },
@@ -435,40 +455,84 @@ struct Media {
     jpeg: Vec<u8>,
     region: Region,
     fresh: bool,
+    perception: Option<Value>,
 }
 
-fn observe(service: &Service, sid: &str) -> Result<Media, &'static str> {
+fn peer_open(socket: &UnixStream) -> bool {
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // Read readiness only. A capture worker must not consume IPC messages.
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    ready >= 0
+        && fd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0
+}
+
+fn observe(service: &Service, sid: &str, socket: &UnixStream) -> Result<Media, &'static str> {
     let ticket = service
         .state
         .lock()
         .unwrap()
         .ticket(sid)
         .ok_or("CAPTURE_NOT_AUTHORIZED")?;
-    let _capture = service.capture.try_lock().map_err(|_| "BUSY")?;
-    let deadline = Instant::now() + wire::IO_TIMEOUT;
+    let deadline = Instant::now() + wire::IO_TIMEOUT - Duration::from_millis(150);
     #[cfg(test)]
     if let Some((entered, resume)) = service.capture_gate.lock().unwrap().take() {
         entered.send(()).unwrap();
         resume.recv_timeout(wire::IO_TIMEOUT).unwrap();
     }
-    let pixels = fixture::capture();
-    let region = Region::FULL;
-    let jpeg = encode_jpeg(region, &pixels)?;
-    let now = Instant::now();
-    if now >= deadline {
-        return Err("TIMEOUT");
-    }
-    let frame_id = service
-        .state
-        .lock()
-        .unwrap()
-        .insert(sid, ticket, pixels.into(), now)?;
+    let peer = socket.try_clone().map_err(|_| "INTERNAL")?;
+    let backend = Arc::clone(&service.backend);
+    let state = Arc::clone(&service.state);
+    let session_id = sid.to_owned();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // One backend operation owns the lock. A stuck display or bus cannot hold
+    // the session or permit locks, and new operations fail fast as BUSY.
+    thread::Builder::new()
+        .name("vision-capture".into())
+        .spawn(move || {
+            let run = || {
+                let mut backend = backend.try_lock().map_err(|_| "BUSY")?;
+                let allowed = || {
+                    state.lock().unwrap().ticket(&session_id) == Some(ticket)
+                        && Instant::now() < deadline
+                        && peer_open(&peer)
+                };
+                if !allowed() {
+                    return Err("CAPTURE_NOT_AUTHORIZED");
+                }
+                let frame = backend.capture(deadline, &allowed)?;
+                let region = Region {
+                    x: 0,
+                    y: 0,
+                    width: frame.width,
+                    height: frame.height,
+                };
+                let jpeg = encode_jpeg(region, &frame.pixels, frame.width)?;
+                Ok((frame, region, jpeg))
+            };
+            let _ = send.send(run());
+        })
+        .map_err(|_| "INTERNAL")?;
+    let (frame, region, jpeg) = receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "TIMEOUT")??;
+    let frame_id = service.state.lock().unwrap().insert(
+        sid,
+        ticket,
+        frame.pixels.into(),
+        [frame.width, frame.height],
+        Instant::now(),
+    )?;
     Ok(Media {
         frame_id,
         ticket,
         jpeg,
         region,
         fresh: true,
+        perception: frame.perception,
     })
 }
 
@@ -482,27 +546,28 @@ fn inspect(service: &Service, sid: &str, params: &Value) -> Result<Media, &'stat
     for (out, value) in coordinates.iter_mut().zip(region) {
         *out = value.as_u64().ok_or("BAD_REQUEST")?;
     }
-    let region = Region::from_wire(coordinates).ok_or("BAD_REQUEST")?;
-    let (ticket, pixels) = {
+    let (ticket, pixels, size) = {
         let state = service.state.lock().unwrap();
         let ticket = state.ticket(sid).ok_or("CAPTURE_NOT_AUTHORIZED")?;
-        let (pixels, _) = state
+        let (pixels, size, _) = state
             .frame(sid, frame_id, Instant::now())
             .ok_or("FRAME_UNAVAILABLE")?;
-        (ticket, pixels)
+        (ticket, pixels, size)
     };
-    let jpeg = encode_jpeg(region, &pixels)?;
+    let region = Region::from_wire(coordinates, size[0], size[1]).ok_or("BAD_REQUEST")?;
+    let jpeg = encode_jpeg(region, &pixels, size[0])?;
     Ok(Media {
         frame_id: frame_id.into(),
         ticket,
         jpeg,
         region,
         fresh: false,
+        perception: None,
     })
 }
 
-fn encode_jpeg(region: Region, pixels: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let jpeg = region.jpeg(pixels).map_err(|_| "INTERNAL")?;
+fn encode_jpeg(region: Region, pixels: &[u8], width: usize) -> Result<Vec<u8>, &'static str> {
+    let jpeg = region.jpeg(pixels, width).map_err(|_| "INTERNAL")?;
     if jpeg.len() > wire::MAX_MEDIA {
         return Err("LIMIT_EXCEEDED");
     }
@@ -529,6 +594,9 @@ fn publish(
         "expiresInMs": expiry.saturating_duration_since(Instant::now()).as_millis() });
     if media.fresh {
         result["frameId"] = json!(media.frame_id);
+        if let Some(perception) = &media.perception {
+            result["perception"] = perception.clone();
+        }
     }
     let header = wire::encode(&success(id, sid, result))?;
     let deadline = Instant::now() + wire::IO_TIMEOUT;
@@ -562,7 +630,7 @@ fn media_expiry(state: &State, sid: &str, media: &Media) -> Result<Instant, &'st
     }
     state
         .frame(sid, &media.frame_id, Instant::now())
-        .map(|(_, expiry)| expiry)
+        .map(|(_, _, expiry)| expiry)
         .ok_or("FRAME_UNAVAILABLE")
 }
 
@@ -581,7 +649,7 @@ mod tests {
 
     #[test]
     fn revocation_during_observe_rejects_even_when_granted_again_before_capture_returns() {
-        let service = Service::default();
+        let service = Service::new(Backend::Fixture);
         let (entered_tx, entered_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         *service.capture_gate.lock().unwrap() = Some((entered_tx, resume_rx));

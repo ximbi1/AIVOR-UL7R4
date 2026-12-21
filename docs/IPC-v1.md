@@ -27,7 +27,7 @@ Sólo la sesión de control puede autorizar o revocar una sesión observadora ex
 {"version":1,"id":"c2","control":"revoke","params":{"sessionId":"081c9b8cf957c4513cd6387760def4fc"}}
 ```
 
-Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras la sesión exista. El único alcance de v1 es el fixture de este proceso. El permiso dura hasta revocación, cierre o timeout de la sesión observadora. Cerrar la conexión de control deja vigentes los permisos ya concedidos. Una reconexión del observador crea una sesión nueva sin permiso. Revocar elimina los frames, invalida el permiso en vuelo y descarta los resultados de la generación anterior incluso si se concede uno nuevo. El proceso de servicio reiniciado comienza sin sesiones ni frames.
+Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras la sesión exista. El alcance lo fija el proceso. Se mantiene el backend `fixture` y Vision 3 añade `x11` para una única ventana vinculada por el launcher. El permiso dura hasta revocación, cierre o timeout de la sesión observadora. Cerrar la conexión de control deja vigentes los permisos ya concedidos. Una reconexión del observador crea una sesión nueva sin permiso. Revocar elimina los frames, invalida el permiso en vuelo y descarta los resultados de la generación anterior incluso si se concede uno nuevo. El proceso de servicio reiniciado comienza sin sesiones ni frames.
 
 ## Operaciones de observación
 
@@ -44,6 +44,8 @@ Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras
 | `release_frame` | `{"frameId":"…"}` | `{}`. Libera la referencia si pertenece a la conexión. Un ID válido ajeno, vencido, inexistente o ya liberado recibe la misma respuesta sin efecto sobre otras sesiones. |
 
 `expiresInMs` es el tiempo restante aproximado al iniciar la entrega, con el reloj monótono del servicio. El cliente debe liberar su copia cuando termine de usarla.
+
+En `observe` con backend `x11`, el campo opcional `perception` contiene `windowRect` y `monitors` en coordenadas raíz X11, `accessibility` con estado `available` o `unavailable` y `elements` con `role`, `name`, `states` y `rect`. El rectángulo de cada elemento se expresa en píxeles del JPEG y puede ser nulo. El tamaño máximo X11 es 1920 × 1080. El JPEG de un `inspect` no repite los metadatos. El saludo, los campos existentes, el framing y la respuesta fixture conservan su forma.
 
 ## Recursos, errores y plazos
 
@@ -63,6 +65,7 @@ Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras
 | `BAD_FRAME` | Longitud inválida, JSON no válido. El servicio cierra tras intentar responder. |
 | `BAD_REQUEST` | Estructura, campos, operación o ROI inválidos. |
 | `UNAUTHORIZED` | Rol, token o uso del plano de control denegados. |
+| `CAPTURE_UNAVAILABLE` | La ventana vinculada no está disponible o aún no repintó. |
 | `CAPTURE_NOT_AUTHORIZED` | La sesión no tiene permiso vigente o revocó la generación de la petición. |
 | `SESSION_UNAVAILABLE` | El objetivo del operador no es una sesión observadora viva. |
 | `FRAME_UNAVAILABLE` | Handle ajeno, inexistente, vencido o liberado. |

@@ -5,8 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::fixture::FRAME_BYTES;
-
 pub const FRAME_TTL: Duration = Duration::from_secs(10);
 const SESSION_BYTES: usize = 8 * 1024 * 1024;
 const TOTAL_BYTES: usize = 16 * 1024 * 1024;
@@ -21,6 +19,7 @@ pub enum Role {
 pub type Ticket = u64;
 
 struct Frame {
+    size: [usize; 2],
     pixels: Arc<[u8]>,
     expires: Instant,
 }
@@ -103,6 +102,7 @@ impl State {
         session_id: &str,
         ticket: Ticket,
         pixels: Arc<[u8]>,
+        size: [usize; 2],
         now: Instant,
     ) -> Result<String, &'static str> {
         if self.ticket(session_id) != Some(ticket) {
@@ -124,7 +124,11 @@ impl State {
             .values()
             .map(|frame| frame.pixels.len())
             .sum();
-        if pixels.len() != FRAME_BYTES
+        if size[0] == 0
+            || size[1] == 0
+            || size[0] > 1920
+            || size[1] > 1080
+            || pixels.len() != size[0] * size[1] * 3
             || session.frames.len() >= SESSION_FRAMES
             || used + pixels.len() > SESSION_BYTES
             || total + pixels.len() > TOTAL_BYTES
@@ -140,6 +144,7 @@ impl State {
         session.frames.insert(
             id.clone(),
             Frame {
+                size,
                 pixels,
                 expires: now + FRAME_TTL,
             },
@@ -152,9 +157,9 @@ impl State {
         session_id: &str,
         frame_id: &str,
         now: Instant,
-    ) -> Option<(Arc<[u8]>, Instant)> {
+    ) -> Option<(Arc<[u8]>, [usize; 2], Instant)> {
         let frame = self.sessions.get(session_id)?.frames.get(frame_id)?;
-        (frame.expires > now).then(|| (Arc::clone(&frame.pixels), frame.expires))
+        (frame.expires > now).then(|| (Arc::clone(&frame.pixels), frame.size, frame.expires))
     }
 
     pub fn release(&mut self, session_id: &str, frame_id: &str) {
@@ -175,8 +180,16 @@ mod tests {
         assert!(state.set_grant(&id, true));
         let ticket = state.ticket(&id).unwrap();
         let now = Instant::now();
-        let pixels: Arc<[u8]> = vec![0; FRAME_BYTES].into();
-        state.insert(&id, ticket, pixels.clone(), now).unwrap();
+        let pixels: Arc<[u8]> = vec![0; crate::fixture::FRAME_BYTES].into();
+        state
+            .insert(
+                &id,
+                ticket,
+                pixels.clone(),
+                [crate::fixture::WIDTH, crate::fixture::HEIGHT],
+                now,
+            )
+            .unwrap();
         assert_eq!(Arc::strong_count(&pixels), 2);
         state.set_grant(&id, false);
         assert_eq!(Arc::strong_count(&pixels), 1);
@@ -184,10 +197,24 @@ mod tests {
         let new_ticket = state.ticket(&id).unwrap();
         assert_ne!(ticket, new_ticket);
         assert_eq!(
-            state.insert(&id, ticket, pixels.clone(), now),
+            state.insert(
+                &id,
+                ticket,
+                pixels.clone(),
+                [crate::fixture::WIDTH, crate::fixture::HEIGHT],
+                now
+            ),
             Err("CAPTURE_NOT_AUTHORIZED")
         );
-        state.insert(&id, new_ticket, pixels.clone(), now).unwrap();
+        state
+            .insert(
+                &id,
+                new_ticket,
+                pixels.clone(),
+                [crate::fixture::WIDTH, crate::fixture::HEIGHT],
+                now,
+            )
+            .unwrap();
         state.close(&id);
         assert_eq!(state.ticket(&id), None);
         assert_eq!(Arc::strong_count(&pixels), 1);
