@@ -224,6 +224,10 @@ fn handshake_health_capabilities_grant_observe_inspect_release_and_session_isola
     );
     assert_eq!(grant(&mut control, "revoke", &first_id)["ok"], true);
     assert_eq!(
+        op(&mut first, "health", json!({}))["result"]["available"],
+        true
+    );
+    assert_eq!(
         op(&mut first, "observe", json!({}))["error"]["code"],
         "CAPTURE_NOT_AUTHORIZED"
     );
@@ -306,7 +310,12 @@ fn expiration_reclaims_quota_and_disconnection_invalidates_session() {
         op(&mut socket, "observe", json!({}))["error"]["code"],
         "LIMIT_EXCEEDED"
     );
-    thread::sleep(Duration::from_millis(10_050));
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        op(&mut socket, "health", json!({}))["result"]["available"],
+        true
+    );
+    thread::sleep(Duration::from_millis(5_050));
     assert_eq!(
         op(
             &mut socket,

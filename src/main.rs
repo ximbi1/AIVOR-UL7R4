@@ -1,6 +1,7 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("Aivor Vision v1 requires Linux");
 
+mod capture;
 mod fixture;
 mod server;
 mod state;
@@ -23,13 +24,33 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = match (args.next(), args.next(), args.next()) {
-        (Some(flag), Some(path), None) if flag == "--socket" => PathBuf::from(path),
-        _ => {
-            return Err(io::Error::other(
-                "usage: aivor-vision --socket /absolute/private/vision.sock",
-            ));
+    let usage = || io::Error::other("usage: aivor-vision --socket PATH [--x11 DISPLAY WINDOW_XID]");
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--socket")) {
+        return Err(usage());
+    }
+    let path = PathBuf::from(args.next().ok_or_else(usage)?);
+    let source = match args.next() {
+        None => None,
+        Some(flag) if flag == "--x11" => {
+            let display = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(usage)?;
+            let window = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or_else(usage)?;
+            let id = match window.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => window.parse(),
+            }
+            .map_err(|_| usage())?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            Some((display, id))
         }
+        _ => return Err(usage()),
     };
     // Read a newline-terminated, bounded token from an inherited pipe. Never
     // accept it as argv, environment or a path controlled by the requester.
@@ -43,5 +64,9 @@ fn run() -> io::Result<()> {
     let mut secret = [0; 64];
     secret.copy_from_slice(&line);
     drop(line);
-    server::serve(&path, secret)
+    let backend = match source {
+        Some((display, id)) => capture::Backend::X11(Box::new(capture::X11::open(&display, id)?)),
+        None => capture::Backend::Fixture,
+    };
+    server::serve(&path, secret, backend)
 }

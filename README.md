@@ -1,6 +1,6 @@
-# Aivor Ultra · Vision 1
+# Aivor Ultra · Vision
 
-Servicio local de Aivor Ultra para validar observación visual y permisos en Linux. Esta versión sirve exclusivamente una imagen sintética determinista de 64 × 48 píxeles. Compila sin bibliotecas gráficas ni sesión de escritorio.
+Servicio local de Aivor Ultra para validar observación visual y permisos en Linux. El backend predeterminado sirve una imagen sintética determinista de 64 × 48 píxeles. Vision 3 añade captura autorizada de una ventana X11 y percepción AT-SPI opcional. Véase [percepción X11](docs/VISION-3.md).
 
 ```sh
 cargo build --locked
