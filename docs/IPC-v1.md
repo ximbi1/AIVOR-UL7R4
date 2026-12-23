@@ -29,7 +29,7 @@ Sólo la sesión de control puede autorizar o revocar una sesión observadora ex
 
 Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras la sesión exista. El alcance lo fija el proceso. Se mantiene el backend `fixture` y Vision 3 añade `x11` para una única ventana vinculada por el launcher. El permiso dura hasta revocación, cierre o timeout de la sesión observadora. Cerrar la conexión de control deja vigentes los permisos ya concedidos. Una reconexión del observador crea una sesión nueva sin permiso. Revocar elimina los frames, invalida el permiso en vuelo y descarta los resultados de la generación anterior incluso si se concede uno nuevo. El proceso de servicio reiniciado comienza sin sesiones ni frames.
 
-## Plano de actuación (Drive 1.1a/1.1b) — permiso independiente, backend implementado pero inalcanzable por IPC
+## Plano de actuación (Drive 1.1a/1.1b/1.1c) — permiso independiente, alcanzable solo bajo las condiciones de 1.1c
 
 Drive 1.1a añade un **segundo permiso, completamente independiente** del de captura, sobre la misma sesión observadora. Autorizar o revocar uno nunca lee ni escribe el estado del otro — tienen generaciones de ticket separadas en el servicio.
 
@@ -38,15 +38,27 @@ Drive 1.1a añade un **segundo permiso, completamente independiente** del de cap
 {"version":1,"id":"c4","control":"revoke_actuation","params":{"sessionId":"081c9b8cf957c4513cd6387760def4fc"}}
 ```
 
-Ambas responden con `actuationAuthorized` en `result`, con la misma idempotencia y alcance por `sessionId` que `authorize`/`revoke`. `revoke_actuation` funciona siempre, en cualquier circunstancia — revocar nunca puede fallar por una razón distinta de que la sesión ya no exista.
+Ambas responden con `actuationAuthorized` en `result`, con la misma idempotencia y alcance por `sessionId` que `authorize`/`revoke`. `revoke_actuation` funciona siempre, en cualquier circunstancia — revocar nunca puede fallar por una razón distinta de que la sesión ya no exista. Desde Drive 1.1c, `revoke_actuation` intenta además, de forma best-effort y acotada, liberar cualquier botón que esa sesión retenga en ese mismo momento — no es necesario desconectarse para que surta efecto.
 
-**`authorize_actuation` depende además de un interruptor de arranque del propio proceso** (`--enable-actuation`, ausente por defecto — ver `README.md`/`DRIVE-1-1.md`). Sin él, `authorize_actuation` devuelve siempre el error `ACTUATION_DISABLED`, para cualquier sesión, en cualquier momento — un cliente no debe reintentarlo esperando que eventualmente tenga éxito. `revoke_actuation` no depende de este interruptor.
+**`authorize_actuation` depende además de un interruptor de arranque del propio proceso** (`--enable-actuation`, ausente por defecto — ver `README.md`/`DRIVE-1-1.md`) **y, desde Drive 1.1c, de que no haya una parada de emergencia activa** (ver más abajo). Sin el flag de arranque, devuelve siempre `ACTUATION_DISABLED`; con una parada activa, devuelve `EMERGENCY_STOPPED`. Ninguno de los dos es un error que valga la pena reintentar a ciegas sin que la condición subyacente cambie. `revoke_actuation` no depende de ninguno de los dos.
 
-**Distinción normativa, vigente en toda la serie Drive 1.1:** `actuationAuthorized: true` en `capabilities` (ver más abajo) significa exclusivamente que **esta sesión tiene el permiso concedido** — nunca que exista una capacidad operativa capaz de ejecutar esa autorización. La única señal de capacidad operativa es `actuationSupported`, que permanece `false` en todo momento hasta que Drive 1.1c introduzca la parada de emergencia (prerrequisito de seguridad para hacerlo reachable). Un cliente nunca debe interpretar `actuationAuthorized: true` como "puedo enviar una acción física" — debe comprobar siempre `actuationSupported` también.
+**Distinción normativa, vigente en toda la serie Drive 1.1:** `actuationAuthorized: true` en `capabilities` (ver más abajo) significa exclusivamente que **esta sesión tiene el permiso concedido** — nunca que exista una capacidad operativa capaz de ejecutar esa autorización. La única señal de capacidad operativa es `actuationSupported`. Un cliente nunca debe interpretar `actuationAuthorized: true` como "puedo enviar una acción física" — debe comprobar siempre `actuationSupported` también.
 
-### Operaciones de actuación (Drive 1.1b) — implementadas, inalcanzables por IPC hasta Drive 1.1c
+### Parada de emergencia (Drive 1.1c)
 
-El backend XTest de clic y movimiento está completamente implementado y validado de forma aislada (`src/capture/x11.rs`, probado directamente contra una ventana GTK real en Xvfb — ver `DRIVE-1-1.md`). **Ninguna de estas operaciones es alcanzable en un build real**: el servicio las refuta incondicionalmente con `ACTUATION_UNSUPPORTED` hasta que Drive 1.1c introduzca la parada de emergencia física — el único prerrequisito de seguridad que falta, no un permiso ni una autorización.
+Mecanismo global, independiente de cualquier sesión, del propio AIVOR CLI y del cliente IPC — un hilo de monitorización XInput2 detecta una doble pulsación física de Escape (nunca sintética — ver `DRIVE-1-1.md`) y detiene inmediatamente toda actuación, en curso o futura, sin depender de este socket para activarse.
+
+```json
+{"version":1,"id":"c5","control":"clear_emergency_stop","params":{}}
+```
+
+Deliberadamente **sin** `sessionId` — es el único control op global. Rearma la parada, revocando primero el `actuationAuthorized` de **todas** las sesiones abiertas (cada una necesita volver a llamar `authorize_actuation` explícitamente tras el rearme) y solo entonces republicando disponibilidad. Falla con `EMERGENCY_MONITOR_UNAVAILABLE` si el monitor de este proceso no está operativo (requiere reiniciar el servicio, ningún reintento ayuda), o con `RECOVERY_PENDING` si aún hay una acción admitida sin resolver o un dispositivo retenido sin confirmar su liberación (reintentar más tarde sí tiene sentido). Es idempotente: si no hay ninguna parada activa, responde éxito sin tocar nada.
+
+`capabilities` gana `emergencyStopped: bool` (global, no por sesión) — permite a un cliente distinguir "temporalmente parado, puede recuperarse" de "nunca disponible en este build" sin necesidad de intentar una acción primero.
+
+### Operaciones de actuación (Drive 1.1b, alcanzables desde Drive 1.1c)
+
+El backend XTest de clic y movimiento (`src/capture/x11.rs`, probado directamente contra una ventana GTK real en Xvfb — ver `DRIVE-1-1.md`) es alcanzable por IPC únicamente cuando, a la vez: el proceso arrancó con `--enable-actuation`, el backend es `x11` real, el monitor de emergencia está operativo, y no hay una parada activa. Fuera de esas condiciones (incluido cualquier build sin el flag de arranque — el único caso que existe hoy sin intervención del operador), el servicio refuta incondicionalmente con `ACTUATION_UNSUPPORTED` o `EMERGENCY_STOPPED`, según cuál sea la causa.
 
 ```json
 {"version":1,"id":"a1","op":"act_move","params":{"frameId":"…","x":120,"y":40,"clientActionId":"move-1"}}
@@ -76,6 +88,9 @@ El backend XTest de clic y movimiento está completamente implementado y validad
 | `ACTION_CANCELLED` | La acción se canceló antes de completarse, sin haber llegado a enviar ningún evento físico. |
 | `ACTION_ID_CONFLICT` | El mismo `clientActionId` se reutilizó con parámetros distintos, dentro de la misma sesión. |
 | `ACTION_UNCERTAIN` | La acción se interrumpió después de que pudiera haber tenido efecto físico (incluido un timeout del despachador); su resultado real es desconocido — nunca se reintenta automáticamente, por nadie, y nunca se reporta como el `TIMEOUT` reintentable usado para observaciones. |
+| `EMERGENCY_STOPPED` (Drive 1.1c) | Actuación detenida por una parada de emergencia activa. Reintentable — puede recuperarse tras un `clear_emergency_stop` explícito. |
+| `RECOVERY_PENDING` (Drive 1.1c) | `clear_emergency_stop` rehusado: todavía hay una acción admitida sin resolver, o un dispositivo retenido sin confirmar su liberación. Reintentable. |
+| `EMERGENCY_MONITOR_UNAVAILABLE` (Drive 1.1c) | El monitor de emergencia de este proceso no está operativo. No reintentable — requiere reiniciar el servicio. |
 
 Ningún cliente debe reintentar `ACTION_UNCERTAIN` esperando resolverlo — el estado queda así de forma permanente para esa sesión; solo una observación nueva y una decisión explícita (fuera de este protocolo) pueden continuar con seguridad.
 
@@ -88,7 +103,7 @@ Ningún cliente debe reintentar `ACTION_UNCERTAIN` esperando resolverlo — el e
 | Operación | Parámetros | Respuesta en `result` |
 |---|---|---|
 | `health` | `{}` | `available`, `serviceVersion`. |
-| `capabilities` | `{}` | `available`, `backend`, `captureSupported`, `captureAuthorized`, `actuationSupported`, `actuationAuthorized`. `actuationAuthorized` refleja el permiso real de esta sesión (ver sección de actuación arriba); `actuationSupported` es siempre falso hasta Drive 1.1c — el backend XTest ya existe (Drive 1.1b) pero permanece inalcanzable por IPC hasta que exista la parada de emergencia. |
+| `capabilities` | `{}` | `available`, `backend`, `captureSupported`, `captureAuthorized`, `actuationSupported`, `actuationAuthorized`, `emergencyStopped`. `actuationAuthorized` refleja el permiso real de esta sesión (ver sección de actuación arriba); `actuationSupported` es `true` solo cuando el flag de arranque, un backend `x11` real, un monitor de emergencia operativo y la ausencia de parada se dan TODOS a la vez (Drive 1.1c) — `false` en cualquier otro caso, incluida cualquier build sin `--enable-actuation`. `emergencyStopped` es global, no por sesión. |
 | `observe` | `{}` | `frameId` opaco, `expiresInMs`, `mime`, `byteLength`, `width`, `height`. Después del JSON, los bytes JPEG. Requiere permiso de esa sesión. |
 | `inspect` | `{"frameId":"…","region":[x,y,width,height]}` | `expiresInMs`, `mime`, `byteLength`, `width`, `height`, seguidos de un JPEG del recorte. Usa coordenadas enteras en píxeles desde la esquina superior izquierda del frame original. La región debe tener área positiva y caber completa. No se crea otro handle ni se renueva el TTL. |
 | `release_frame` | `{"frameId":"…"}` | `{}`. Libera la referencia si pertenece a la conexión. Un ID válido ajeno, vencido, inexistente o ya liberado recibe la misma respuesta sin efecto sobre otras sesiones. |

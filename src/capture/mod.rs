@@ -132,6 +132,16 @@ impl Backend {
             Self::X11(backend) => backend.release_all(owner),
         }
     }
+
+    // Drive 1.1c: the global, ownership-agnostic release reserved for the emergency-stop
+    // path — see `X11::emergency_release`'s own doc comment. Never exposed per-session
+    // over IPC.
+    pub fn emergency_release(&mut self) -> bool {
+        match self {
+            Self::Fixture => true,
+            Self::X11(backend) => backend.emergency_release(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

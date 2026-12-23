@@ -51,6 +51,15 @@ struct Session {
     // `actuation_enabled`/ACTUATION_DISABLED) — this field exists purely as the
     // permission plumbing Drive 1.1b+ will read from.
     act_grant: Option<Ticket>,
+    // Drive 1.1c: the emergency generation `act_grant` (when `Some`) was minted under —
+    // opaque to `State` itself (just a `u64` it never interprets), compared by the
+    // caller against the LIVE emergency generation to decide whether this grant is still
+    // usable. This is what lets an active stop invalidate every existing grant's
+    // observable authorization status INSTANTLY, from the moment the stop itself happens
+    // (a lock-free generation bump in `emergency.rs`), without the monitor or anyone else
+    // needing to touch `State` at all — the invalidation is a property of the READ, not
+    // a write that has to race to keep up with the stop.
+    act_grant_epoch: u64,
     frames: HashMap<String, Frame>,
     // Drive 1.1b: client-chosen action ids, scoped to this session and permanent for
     // its lifetime — never cleared on revoke/reauthorize. See ActionLookup's doc
@@ -117,6 +126,7 @@ impl State {
                         role,
                         grant: None,
                         act_grant: None,
+                        act_grant_epoch: 0,
                         frames: HashMap::new(),
                         actions: HashMap::new(),
                     },
@@ -184,8 +194,55 @@ impl State {
         true
     }
 
+    // Drive 1.1c: production code consults `act_ticket_valid_at` instead everywhere that
+    // "is this session's grant currently usable" matters (capabilities, admission) — see
+    // its own doc comment. This plain, epoch-oblivious lookup survives as a test-only
+    // introspection helper (e.g. confirming a grant is still PHYSICALLY present in
+    // `State` even while its epoch has gone stale, or absent after a revoke).
+    #[cfg(test)]
     pub fn act_ticket(&self, id: &str) -> Option<Ticket> {
         self.sessions.get(id)?.act_grant
+    }
+
+    // Drive 1.1c: the SAME grant/idempotency semantics as `set_act_grant(id, true)` —
+    // implemented by calling it directly — plus stamping the emergency generation this
+    // grant was minted under, atomically within this same call (one `State` lock
+    // acquisition from the caller's side). `epoch` is opaque here; see `act_grant_epoch`'s
+    // own doc comment.
+    pub fn set_act_grant_at_epoch(&mut self, id: &str, epoch: u64) -> bool {
+        if !self.set_act_grant(id, true) {
+            return false;
+        }
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.act_grant_epoch = epoch;
+        }
+        true
+    }
+
+    // Drive 1.1c: returns the ticket only if a grant exists AND it was minted under
+    // EXACTLY `epoch` — `None` for an absent grant, same as `act_ticket`, but ALSO
+    // `None` for a grant that exists but was minted under a now-stale generation (an
+    // emergency stop happened since). This is the authoritative "is this session's
+    // actuation authorization usable right now" check — used wherever that truthfully
+    // observable status matters (capabilities, admission), never by the dedup/worker
+    // machinery that already has its own, separate, lock-free stop check.
+    pub fn act_ticket_valid_at(&self, id: &str, epoch: u64) -> Option<Ticket> {
+        let session = self.sessions.get(id)?;
+        let ticket = session.act_grant?;
+        (session.act_grant_epoch == epoch).then_some(ticket)
+    }
+
+    // Drive 1.1c: called ONLY by a confirmed, successful emergency rearm
+    // (`clear_emergency_stop`) — revokes every open session's actuation grant
+    // unconditionally, before availability is republished. "Tras el rearme, cada sesión
+    // necesita una nueva autorización explícita": an old ticket must never silently
+    // survive a stop/clear cycle, so this never checks whether a session even had one —
+    // it simply ensures none does, same effect as calling `set_act_grant(id, false)` for
+    // every session, without needing each session's id individually.
+    pub fn revoke_all_act_grants(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.act_grant = None;
+        }
     }
 
     // Review fix: a clientActionId, once used by a session, is claimed PERMANENTLY for
