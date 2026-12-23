@@ -26,7 +26,7 @@ use std::{
     io::Write,
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -44,6 +44,76 @@ fn locate_aivor_cli() -> Option<PathBuf> {
         .find(|candidate| candidate.join("src/ultra-ipc.js").is_file())
 }
 
+// Review fix: cleanup used to run only at the end of a straight-line successful test —
+// a panic from any assertion in between (or a startup timeout) would skip it entirely,
+// leaking the child process and its temp socket directory. Drop runs during unwinding
+// too (this crate uses the default unwind panic strategy, not panic=abort), so tying
+// cleanup to this guard's lifetime instead of to reaching the end of the function makes
+// it unconditional: constructed the instant the child process exists, regardless of what
+// happens afterward.
+struct ServiceGuard {
+    process: Child,
+    socket_dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl ServiceGuard {
+    fn spawn(extra_args: &[&str]) -> Self {
+        let nonce: u64 = getrandom::u64().unwrap();
+        let socket_dir = std::env::temp_dir().join(format!("vision-node-compat-{nonce:x}"));
+        let socket = socket_dir.join("vision.sock");
+        let process = Command::new(env!("CARGO_BIN_EXE_aivor-vision"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn aivor-vision");
+        // The guard exists from this point on — any panic below (including from the
+        // stdin write) still runs Drop::drop and tears the process/directory down.
+        let mut guard = Self {
+            process,
+            socket_dir,
+            socket,
+        };
+        guard
+            .process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{TOKEN}\n").as_bytes())
+            .unwrap();
+        guard
+    }
+
+    fn wait_for_socket(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self
+            .socket
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
+        {
+            assert!(
+                self.process.try_wait().unwrap().is_none(),
+                "aivor-vision exited before creating its socket"
+            );
+            assert!(Instant::now() < deadline, "socket was not created in time");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ServiceGuard {
+    fn drop(&mut self) {
+        // Best-effort on every step: a process that already exited (or a directory
+        // already removed by some other path) must never turn a cleanup attempt itself
+        // into a second panic while one is already unwinding.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.socket_dir);
+    }
+}
+
 #[test]
 fn real_ultra_ipc_js_client_accepts_capabilities_from_a_service_started_without_drive_mode() {
     let Some(aivor_cli) = locate_aivor_cli() else {
@@ -55,35 +125,10 @@ fn real_ultra_ipc_js_client_accepts_capabilities_from_a_service_started_without_
         return;
     };
 
-    let nonce: u64 = getrandom::u64().unwrap();
-    let socket = std::env::temp_dir().join(format!("vision-node-compat-{nonce:x}/vision.sock"));
     // Deliberately NO --enable-actuation — this is the default, real-world state of every
     // deployment today, and the only one this test is for.
-    let mut service = Command::new(env!("CARGO_BIN_EXE_aivor-vision"))
-        .arg("--socket")
-        .arg(&socket)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    service
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{TOKEN}\n").as_bytes())
-        .unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !socket
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_socket())
-    {
-        assert!(
-            service.try_wait().unwrap().is_none(),
-            "aivor-vision exited before creating its socket"
-        );
-        assert!(Instant::now() < deadline, "socket was not created in time");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut guard = ServiceGuard::spawn(&[]);
+    guard.wait_for_socket();
 
     // The real client module, required verbatim from the sibling checkout — never copied,
     // reimplemented, or weakened for this test. Built via plain concatenation (not
@@ -91,7 +136,7 @@ fn real_ultra_ipc_js_client_accepts_capabilities_from_a_service_started_without_
     // itself needs no brace-escaping gymnastics this way.
     let client_literal =
         serde_json::to_string(aivor_cli.join("src/ultra-ipc.js").to_str().unwrap()).unwrap();
-    let socket_literal = serde_json::to_string(socket.to_str().unwrap()).unwrap();
+    let socket_literal = serde_json::to_string(guard.socket.to_str().unwrap()).unwrap();
     let script = format!(
         "const {{ connectUltra }} = require({client_literal});\n\
          (async () => {{\n\
@@ -114,10 +159,8 @@ fn real_ultra_ipc_js_client_accepts_capabilities_from_a_service_started_without_
         .output()
         .expect("node must be available to run this compatibility check");
 
-    let _ = service.kill();
-    let _ = service.wait();
-    let _ = std::fs::remove_dir_all(socket.parent().unwrap());
-
+    // `guard` is dropped at the end of this scope regardless of the assertion outcome
+    // below (including on panic) — no explicit cleanup call needed here.
     assert!(
         output.status.success(),
         "the real AIVOR CLI ultra-ipc.js client rejected this service's capabilities response \

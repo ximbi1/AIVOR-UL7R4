@@ -831,6 +831,22 @@ mod tests {
             assert_eq!(caps["captureAuthorized"], false);
             assert_eq!(caps["actuationAuthorized"], false);
 
+            // Review fix: a revoke must never leave the actuation plane permanently
+            // stuck off — reauthorizing after the revoke above must succeed again over
+            // the real wire, landing on a fresh (internally new-generation — see
+            // state::tests::revoking_and_reauthorizing_actuation_mints_a_new_ticket_...)
+            // grant, not fail as if the session were somehow poisoned by its own history.
+            assert_eq!(
+                exchange(&mut operator, control_op("authorize_actuation"))["result"]["actuationAuthorized"],
+                true
+            );
+            let caps = exchange(&mut observer, capabilities())["result"].clone();
+            assert_eq!(caps["actuationAuthorized"], true);
+            assert_eq!(
+                caps["captureAuthorized"], false,
+                "re-authorizing actuation must still never touch capture, which stayed revoked above"
+            );
+
             drop(observer);
             drop(operator);
             client.join().unwrap();
