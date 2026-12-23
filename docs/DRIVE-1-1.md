@@ -967,6 +967,64 @@ nunca llega a ser `true`.
   anteriores (Xvfb no puede producir una pulsación genuinamente física, documentado sin
   cambios).
 
+## Cuarta ronda de correcciones tras revisión del commit f3fa337 (antes de mergear)
+
+Confirmadas las cuatro correcciones de la ronda anterior sin necesidad de nuevo refactor
+arquitectónico. Dos puntos concretos, ambos dentro del propio mecanismo de rearme.
+
+### 1. Limpieza diferida tras timeout de `clear_emergency_stop`
+
+`bounded_backend_release` puede devolver `false` (su propio límite de espera expiró)
+mientras su hilo trabajador interno sigue vivo, reintentando `try_lock` indefinidamente
+(ver su propio comentario de diseño, ronda 2). El cierre que la Fase 2 de
+`clear_emergency_stop` le pasaba no tenía ninguna comprobación de generación — a diferencia
+de `spawn_emergency_cleanup`, que sí la tiene desde la ronda 2 — así que un intento de
+`clear_emergency_stop` que expira por timeout podía dejar un hilo huérfano que, más tarde,
+al fin conseguir el lock, liberaba el backend INCONDICIONALMENTE, sin importar si para
+entonces pertenecía a un rearme posterior ya exitoso. El cierre se extrajo a una función
+nombrada, `clear_emergency_release_closure` (mismo motivo que `spawn_emergency_cleanup`:
+permite probarlo directamente), y ahora comprueba `emergency.generation() != generation ||
+!emergency.is_stopped()` antes de liberar — exactamente la misma guarda, revisada fresca
+solo tras adquirir realmente el lock del backend (lo que la hace libre de carreras frente a
+un rearme concurrente, que necesita ese mismo lock para confirmar).
+
+### 2. Sincronización admisión-rearme
+
+`admit()` corre dentro del mismo lock de `State` que `begin_action` (fijado en la ronda 3),
+pero la Fase 1 de `clear_emergency_stop` leía `admitted_count()` como un átomo suelto, sin
+relación alguna con ese lock — una acción que ya había validado su ticket (sujetando ese
+lock) pero que aún no había llegado a su propia llamada a `admit()`, unas líneas más
+adelante, se leía como "0 admitidas" en ese instante. El bucle de espera de la Fase 1 ahora,
+al observar `admitted_count() == 0`, adquiere y libera inmediatamente el lock de `State`
+como barrera: como la sección crítica completa de `actuate()` (validación de ticket hasta
+`admit()`) sujeta ese mismo lock durante todo su tramo, esta barrera bloquea hasta que
+cualquier admisión en curso termine de contabilizarse, y solo entonces vuelve a comprobar
+`admitted_count()`. Nunca toca `trigger_stop` ni al monitor — solo el propio rearme, que ya
+tiene esperas acotadas, está dispuesto a bloquearse aquí.
+
+### Validación de esta ronda
+
+- **Ambas regresiones nuevas se verificaron explícitamente contra commit `f3fa337`**
+  (revirtiendo temporalmente las dos correcciones de arriba, dejando las pruebas intactas):
+  ambas fallan — `an_orphaned_phase_2_release_from_a_timed_out_clear_never_touches_a_later_successful_rearm`
+  reproduce con backend X11 real un timeout genuino de `clear_emergency_stop` (lock del
+  backend retenido deliberadamente más allá de `wire::IO_TIMEOUT`) seguido de un segundo
+  episodio de parada+rearme real e independiente, y confirma que el hilo huérfano de la
+  Fase 2 original no toca el botón retenido de ese episodio posterior;
+  `clear_emergency_stop_s_admitted_wait_fences_against_an_in_flight_ticket_validation`
+  mantiene el lock de `State` desde el hilo de prueba (como sustituto exacto de la sección
+  crítica de `actuate()`) y confirma que `clear_emergency_stop` no llega a ejecutar su Fase
+  2 (observable vía un botón retenido real que de otro modo se liberaría casi al instante)
+  mientras ese lock sigue sujeto. Revertidas las correcciones, ambas pruebas fallan tal
+  como se esperaba; reaplicadas, ambas pasan.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- `cargo test --locked`: 83 unitarios + 5 de integración + 1 de compatibilidad Node = 89 en
+  total bajo Xvfb; cero regresión sobre los 87 previos.
+- Regresión completa del cliente real de AIVOR CLI (24 pruebas) sin cambios: cero
+  regresión.
+- Sin cambios de alcance, sin rediseño arquitectónico, sin nuevas capacidades — ambas
+  correcciones son estrictamente internas al mecanismo de rearme de 1.1c.
+
 ## Diseño congelado — estado final
 
 Los dos puntos que 1.1a dejó pendientes y 1.1b congeló quedan resueltos en esta entrega:
@@ -1066,3 +1124,12 @@ snapshot completo tras adquirirlo, `admit()` movido dentro del lock de `begin_ac
 `authorize_actuation_gate`, tests nuevos), este documento.
 
 **Sin tocar**: el resto de la lista "Sin tocar" de 1.1c sigue aplicando sin excepción.
+
+### Cuarta ronda de correcciones (mismo PR #4)
+
+**Modificados**: `src/server.rs` (`clear_emergency_release_closure` extraída y con guarda
+de generación, barrera de `State::lock()` en la Fase 1 de `clear_emergency_stop`, tests
+nuevos verificados contra `f3fa337`), este documento.
+
+**Sin tocar**: el resto de la lista "Sin tocar" de 1.1c sigue aplicando sin excepción. Sin
+cambios de arquitectura, sin nuevas capacidades.

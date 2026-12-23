@@ -861,7 +861,25 @@ fn clear_emergency_stop(service: &Service) -> Result<Value, &'static str> {
     // admitted (committed in the dedup table) before its worker has even started, let
     // alone taken the lock.
     let admitted_deadline = Instant::now() + wire::IO_TIMEOUT;
-    while service.emergency.admitted_count() != 0 {
+    loop {
+        if service.emergency.admitted_count() == 0 {
+            // Review fix (round 4, finding 2): `admit()` runs inside the SAME `State`
+            // lock acquisition as `begin_action` (see `actuate()`'s own doc comment), but
+            // this loop reads `admitted_count()` as a plain atomic, with no relationship
+            // to that lock at all. A request that has already validated its ticket (while
+            // HOLDING that lock) but hasn't yet reached its own `admit()` call a few
+            // statements later would read as "0 admitted" here, even though it is
+            // genuinely in flight. Acquiring (and immediately releasing) the SAME lock
+            // here is a fence: `actuate()`'s entire critical section — ticket validation
+            // through `admit()` — holds that lock for its whole span, so this blocks
+            // until any such in-flight request has finished incrementing the counter.
+            // Only a rearm (an operator-triggered, already-bounded-waiting operation) is
+            // ever willing to block on this — `trigger_stop` and the monitor never do.
+            drop(service.state.lock().unwrap());
+            if service.emergency.admitted_count() == 0 {
+                break;
+            }
+        }
         if Instant::now() >= admitted_deadline {
             return Err("RECOVERY_PENDING");
         }
@@ -872,9 +890,19 @@ fn clear_emergency_stop(service: &Service) -> Result<Value, &'static str> {
     // `bounded_backend_release` specifically so the BOUND covers the release operation
     // itself (an X11 round-trip that could itself hang), not merely the wait to acquire
     // the lock.
-    if !bounded_backend_release(Arc::clone(&service.backend), wire::IO_TIMEOUT, |backend| {
-        backend.emergency_release()
-    }) {
+    //
+    // Review fix (round 4, finding 1): `bounded_backend_release`'s own inner worker
+    // thread can outlive THIS call's bounded wait (see its own doc comment) — if this
+    // attempt times out here but that orphaned thread later acquires the backend lock
+    // after a DIFFERENT, successful rearm has since happened, it must never touch
+    // whatever that later episode holds. Re-checked, fresh, only once the lock is
+    // actually acquired (mirrors `spawn_emergency_cleanup`'s own staleness guard, which
+    // is race-free for the identical reason: a rearm needs this SAME lock to confirm).
+    if !bounded_backend_release(
+        Arc::clone(&service.backend),
+        wire::IO_TIMEOUT,
+        clear_emergency_release_closure(Arc::clone(&service.emergency), generation),
+    ) {
         return Err("RECOVERY_PENDING");
     }
 
@@ -886,6 +914,26 @@ fn clear_emergency_stop(service: &Service) -> Result<Value, &'static str> {
         // A newer stop (or a concurrent clear) raced us — the newer state always wins;
         // grants were already revoked, which is harmless.
         Err(()) => Err("RECOVERY_PENDING"),
+    }
+}
+
+// Review fix (round 4, finding 1): the closure `clear_emergency_stop`'s Phase 2 hands to
+// `bounded_backend_release`. Named and extracted (rather than inline) specifically so it
+// can be exercised directly by a deterministic test without needing to orchestrate a real
+// lock-timeout race — mirrors `spawn_emergency_cleanup`'s own staleness guard in
+// emergency.rs exactly: only actually releases if the generation this call targeted is
+// STILL the current one and it is STILL stopped, checked fresh, only once the backend
+// lock is actually held (which is what makes this race-free against a concurrent rearm:
+// completing a rearm needs this SAME lock).
+fn clear_emergency_release_closure(
+    emergency: Arc<EmergencyState>,
+    generation: u64,
+) -> impl Fn(&mut Backend) -> bool + Send + Clone + 'static {
+    move |backend| {
+        if emergency.generation() != generation || !emergency.is_stopped() {
+            return true;
+        }
+        backend.emergency_release()
     }
 }
 
@@ -3404,6 +3452,234 @@ mod tests {
             assert!(
                 released,
                 "a cleanup matching the current (g2) episode must still actually release"
+            );
+        }
+    }
+
+    // Review fix (round 4): two further races in `clear_emergency_stop` itself, both
+    // against the real X11 backend so "released"/"still retained" are genuine, observable
+    // facts. Both regressions were verified to FAIL against commit f3fa337 (before these
+    // fixes existed) and PASS after.
+    mod round_4_clear_emergency_stop_races {
+        use super::*;
+        use crate::capture::X11;
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Child, ChildStdout, Command, Stdio},
+        };
+
+        fn xvfb_ready() -> Option<String> {
+            if std::env::var("AIVOR_TEST_XVFB").ok().as_deref() != Some("1") {
+                return None;
+            }
+            std::env::var("DISPLAY").ok().filter(|d| d.starts_with(':'))
+        }
+
+        struct Fixture {
+            child: Child,
+            stdout: BufReader<ChildStdout>,
+        }
+
+        impl Fixture {
+            fn spawn() -> Self {
+                let mut child = Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/x11_click_fixture.py"
+                    ))
+                    .args(["420", "270"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("failed to spawn GTK fixture — requires python3 + PyGObject + Gtk3");
+                let stdout = BufReader::new(child.stdout.take().unwrap());
+                Self { child, stdout }
+            }
+
+            fn window(&mut self) -> u32 {
+                let mut line = String::new();
+                self.stdout
+                    .read_line(&mut line)
+                    .expect("fixture stdout closed unexpectedly");
+                let value: Value = serde_json::from_str(line.trim()).unwrap();
+                value["window"].as_u64().unwrap() as u32
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn leave_a_retained_button(x11: &mut X11, owner: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let snapshot = x11
+                .capture(deadline, &|| true)
+                .expect("capture must succeed against the real fixture window");
+            let target = ActuationTarget {
+                anchor_rect: snapshot.window_rect.unwrap(),
+                frame_size: [snapshot.width, snapshot.height],
+                point: [(snapshot.width / 2) as i64, (snapshot.height / 2) as i64],
+            };
+            x11.force_send_failure_in(3); // Motion, Press (real), Release (synthetic failure)
+            let result = x11.act_click(target, crate::capture::Button::Left, owner, &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "INTERNAL",
+                    physical_effect: true
+                }),
+                "setup precondition: the release must have failed, leaving a real retained button"
+            );
+            assert!(
+                x11.is_held_by(owner),
+                "setup precondition: must be retained"
+            );
+        }
+
+        // Finding 1: `bounded_backend_release`'s inner worker thread can outlive a
+        // `clear_emergency_stop` call that gave up waiting on it (see its own doc
+        // comment). Forces exactly that: holds the backend lock past the call's own
+        // bound so it times out and returns `RECOVERY_PENDING`, while its orphaned inner
+        // thread keeps retrying. A SECOND, independent, successful stop+rearm then
+        // happens (bypassing the backend entirely — `trigger_stop`/`try_clear` never
+        // need it) before the lock is finally released, leaving a real button retained
+        // under that NEW episode. The orphaned worker must never touch it.
+        #[test]
+        fn an_orphaned_phase_2_release_from_a_timed_out_clear_never_touches_a_later_successful_rearm()
+         {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn();
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            leave_a_retained_button(&mut x11, "owner");
+            let service = Service::new(Backend::X11(Box::new(x11)), true);
+            service.emergency.mark_monitor_healthy();
+
+            let g1 = service.emergency.trigger_stop();
+
+            thread::scope(|scope| {
+                // Simulates a long-running backend operation (e.g. a slow X11 round
+                // trip) that outlasts `clear_emergency_stop`'s own bound — the SAME
+                // mutex `bounded_backend_release` itself tries to acquire.
+                let held = service.backend.lock().unwrap();
+
+                let result = scope.spawn(|| clear_emergency_stop(&service));
+                assert_eq!(
+                    result.join().unwrap(),
+                    Err("RECOVERY_PENDING"),
+                    "Phase 2 must time out while the backend lock is held elsewhere"
+                );
+                // The call above has already returned, but `bounded_backend_release`'s
+                // own inner worker thread (orphaned, targeting g1) is still alive,
+                // still retrying `try_lock` on the very mutex `held` is holding right
+                // now — exactly the scenario this test exists to reproduce.
+
+                // While STILL holding the backend lock (so nothing else could possibly
+                // have touched it), a SECOND, fully independent emergency episode
+                // starts and resolves — `trigger_stop`/`try_clear` are both lock-free
+                // and need no backend access at all.
+                let g2 = service.emergency.trigger_stop();
+                assert_ne!(g1, g2);
+                assert!(service.emergency.try_clear(g2).is_ok());
+                assert!(!service.emergency.is_stopped());
+
+                drop(held);
+            });
+
+            // The orphaned g1-targeted worker should now be free to acquire the lock —
+            // give it ample time to do so, then confirm it left the g2 episode's button
+            // alone.
+            thread::sleep(wire::IO_TIMEOUT + Duration::from_millis(500));
+            {
+                let backend = service.backend.lock().unwrap();
+                let Backend::X11(x11) = &*backend else {
+                    panic!("expected the X11 backend")
+                };
+                assert!(
+                    x11.is_held_by("owner"),
+                    "an orphaned release from a timed-out clear (g1) must never touch a button \
+                     belonging to a later, successfully rearmed episode (g2)"
+                );
+            }
+
+            // Test hygiene: this Xvfb display is shared across every test in this
+            // process — a real button left physically pressed (by design, above) would
+            // otherwise leak into whichever test runs next. Released directly, bypassing
+            // the generation check entirely, since the assertion it exists to protect
+            // has already been made.
+            {
+                let mut backend = service.backend.lock().unwrap();
+                backend.emergency_release();
+            }
+        }
+
+        // Finding 2: `admit()` runs inside `State`'s lock, but `clear_emergency_stop`'s
+        // Phase 1 read `admitted_count()` as a bare atomic with no relationship to that
+        // lock at all — a request that validated its ticket (holding that lock) but
+        // hadn't yet reached `admit()` a few statements later would read as "0 admitted".
+        // Holds `State`'s lock directly (standing in for exactly that in-flight window)
+        // and confirms `clear_emergency_stop` cannot even reach Phase 2 (observed via a
+        // real retained button that would otherwise be released near-instantly) while it
+        // is held.
+        #[test]
+        fn clear_emergency_stop_s_admitted_wait_fences_against_an_in_flight_ticket_validation() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn();
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            leave_a_retained_button(&mut x11, "owner");
+            let service = Service::new(Backend::X11(Box::new(x11)), true);
+            service.emergency.mark_monitor_healthy();
+            service.emergency.trigger_stop();
+            assert_eq!(service.emergency.admitted_count(), 0);
+
+            thread::scope(|scope| {
+                // Stands in for `actuate()`'s own critical section between validating a
+                // ticket and calling `admit()` a few statements later — both happen
+                // while holding this SAME lock.
+                let state_guard = service.state.lock().unwrap();
+
+                let handle = scope.spawn(|| clear_emergency_stop(&service));
+
+                // Comfortably long enough for Phase 1 (admitted_count==0, no fence) and
+                // Phase 2 (backend free) to have both already run if Phase 1 never
+                // synchronizes with `State`'s lock at all.
+                thread::sleep(Duration::from_millis(400));
+                {
+                    let backend = service.backend.lock().unwrap();
+                    let Backend::X11(x11) = &*backend else {
+                        panic!("expected the X11 backend")
+                    };
+                    assert!(
+                        x11.is_held_by("owner"),
+                        "clear_emergency_stop must not have reached Phase 2 yet while an \
+                         in-flight ticket validation still holds State's lock"
+                    );
+                }
+
+                drop(state_guard);
+                assert_eq!(
+                    handle.join().unwrap(),
+                    Ok(json!({ "emergencyStopped": false })),
+                    "once released, the rearm must proceed and succeed normally"
+                );
+            });
+
+            let backend = service.backend.lock().unwrap();
+            let Backend::X11(x11) = &*backend else {
+                panic!("expected the X11 backend")
+            };
+            assert!(
+                !x11.is_held_by("owner"),
+                "Phase 2 must have actually run once the fence cleared"
             );
         }
     }
