@@ -66,6 +66,16 @@ pub struct X11 {
     // exist in a binary anyone could run.
     #[cfg(test)]
     force_send_failure_at: std::cell::Cell<u32>,
+    // Drive 1.1c, test-only seam: if armed, `act_click` announces arrival at its one
+    // checkpoint (right after Motion lands, before the second revalidation/Press) on the
+    // first channel, then blocks on the second until the test releases it — lets an
+    // integration test deterministically know a REAL in-flight actuation is paused at a
+    // known point (not just "probably by now"), exercise an emergency stop concurrently
+    // with it, then resume and observe no further physical event was ever sent. Does not
+    // exist in a binary anyone could run.
+    #[cfg(test)]
+    mid_click_gate:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -129,6 +139,8 @@ impl X11 {
             held: None,
             #[cfg(test)]
             force_send_failure_at: std::cell::Cell::new(0),
+            #[cfg(test)]
+            mid_click_gate: std::sync::Mutex::new(None),
         };
         let root = backend.geometry()?.root;
         if root != backend.conn.setup().roots[screen].root || !backend.current() {
@@ -614,6 +626,35 @@ impl X11 {
         matches!(&self.held, Some((_, held_owner)) if held_owner == owner)
     }
 
+    // Drive 1.1c, test-only seam: arms `act_click`'s one checkpoint (see `mid_click_gate`'s
+    // own doc comment). Returns `(proceed, arrived)`: the test calls `arrived.recv()` to
+    // learn, deterministically, that the worker has genuinely reached the checkpoint and
+    // is now paused there — not merely "probably by now" — then does whatever it needs to
+    // concurrently (e.g. trigger an emergency stop) before calling `proceed.send(())` to
+    // release it.
+    #[cfg(test)]
+    pub(crate) fn arm_mid_click_gate(
+        &self,
+    ) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        *self.mid_click_gate.lock().unwrap() = Some((arrived_tx, proceed_rx));
+        (proceed_tx, arrived_rx)
+    }
+
+    // No-op unless armed by `arm_mid_click_gate` — a production build never constructs a
+    // gate, so this is always a free, immediate return there.
+    #[cfg(test)]
+    fn test_checkpoint(&self) {
+        if let Some((arrived, proceed)) = self.mid_click_gate.lock().unwrap().take() {
+            let _ = arrived.send(());
+            let _ = proceed.recv();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn test_checkpoint(&self) {}
+
     fn button_code(button: Button) -> u8 {
         match button {
             Button::Left => 1,
@@ -696,6 +737,7 @@ impl X11 {
                 code,
                 physical_effect: true,
             })?;
+        self.test_checkpoint();
 
         // From here on a physical event has already reached the X server (the motion
         // above) — every outcome below, success or failure, carries physical_effect:
@@ -805,6 +847,31 @@ impl X11 {
             }
             Err(_) => {
                 self.held = Some((Held::Uncertain(code), owner.to_owned()));
+                false
+            }
+        }
+    }
+
+    // Drive 1.1c: the global, ownership-agnostic twin of `release_all` — reserved
+    // exclusively for the emergency-stop path (never exposed per-session over IPC; see
+    // server.rs's `emergency` module). Releases whatever is currently retained
+    // regardless of which session's id caused it, since an emergency stop does not know
+    // or care which session is responsible — only that nothing stays physically pressed.
+    // Same confirm-before-clearing contract as `release_all`: never declares the
+    // actuator clean without an actual confirmed release.
+    pub fn emergency_release(&mut self) -> bool {
+        let Some((held, owner)) = &self.held else {
+            return true;
+        };
+        let code = held.code();
+        let owner = owner.clone();
+        match self.send_event(BUTTON_RELEASE_EVENT, code, self.root, 0, 0) {
+            Ok(()) => {
+                self.held = None;
+                true
+            }
+            Err(_) => {
+                self.held = Some((Held::Uncertain(code), owner));
                 false
             }
         }

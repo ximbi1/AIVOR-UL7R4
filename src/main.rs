@@ -2,6 +2,7 @@
 compile_error!("Aivor Vision v1 requires Linux");
 
 mod capture;
+mod emergency;
 mod fixture;
 mod server;
 mod state;
@@ -80,9 +81,13 @@ fn run() -> io::Result<()> {
     let mut secret = [0; 64];
     secret.copy_from_slice(&line);
     drop(line);
+    // Drive 1.1c: the emergency monitor needs its OWN, independent X11 connection to the
+    // same display (never sharing the backend's) — captured here, before `source` is
+    // consumed building the backend, so `serve` can spawn it when actuation is enabled.
+    let monitor_display = source.as_ref().map(|(display, _)| display.clone());
     let backend = match source {
         Some((display, id)) => capture::Backend::X11(Box::new(capture::X11::open(&display, id)?)),
         None => capture::Backend::Fixture,
     };
-    server::serve(&path, secret, backend, enable_actuation)
+    server::serve(&path, secret, backend, enable_actuation, monitor_display)
 }

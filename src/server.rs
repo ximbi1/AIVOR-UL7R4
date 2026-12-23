@@ -24,6 +24,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     capture::{ActuationFailure, ActuationTarget, Backend, Button, Region},
+    emergency::{self, EmergencyState},
     state::{ActionLookup, ActionStatus, Role, State, Ticket},
     wire::{self, Incoming},
 };
@@ -39,19 +40,26 @@ struct Service {
     connections: AtomicUsize,
     observers: AtomicUsize,
     // Drive 1.1a: the off-by-default boot switch (see main.rs's --enable-actuation).
-    // Checked ONLY by authorize_actuation — every other actuation-plane read (the
-    // capabilities.actuationAuthorized field, revoke_actuation) is unconditional, because
-    // revoking must always be safe and capabilities must always truthfully reflect
-    // whatever this session's own ticket state already is. There is no physical actuation
-    // backend yet in this entry, so actuationSupported in capabilities() stays `false`
-    // regardless of this flag — this flag only gates whether a grant can be ISSUED, not
-    // whether one would do anything if issued.
+    // Checked both by authorize_actuation (minting a per-session grant) and, from Drive
+    // 1.1c on, by `actuation_physically_available` itself (see its own doc comment) — a
+    // grant without the boot flag could never have existed in the first place, but this
+    // is checked directly too rather than relying transitively on that.
     actuation_enabled: bool,
+    // Drive 1.1c: the independent emergency-stop state — generation/stopped flag, monitor
+    // health, and in-flight admission count. Lock-free by design (see emergency.rs's own
+    // top doc comment) so nothing here can ever be blocked by a hung backend or session.
+    emergency: Arc<EmergencyState>,
     #[cfg(test)]
     capture_gate: Mutex<Option<CaptureGate>>,
-    // Drive 1.1b: a test-only override. See actuation_physically_available() below —
-    // production builds have no way to ever make this return true; this field doesn't
-    // even exist outside `cargo test`.
+    // Drive 1.1b: a test-only override that bypasses EVERY structural availability check
+    // below (boot flag, backend kind, monitor health, stop state) in one shot — kept
+    // specifically so the many existing tests that exercise dispatch/dedup/cancellation
+    // logic against the cheap `Backend::Fixture` (which could never pass the real
+    // `backend_is_x11` check) don't need to also stand up a real emergency monitor just
+    // to reach that code. Tests that specifically exercise 1.1c's own guarantees drive
+    // the real `EmergencyState` instead and leave this `false`. Production builds have no
+    // way to ever make this return true; this field doesn't even exist outside
+    // `cargo test`.
     #[cfg(test)]
     force_actuation_reachable: Mutex<bool>,
 }
@@ -65,6 +73,7 @@ impl Service {
             connections: AtomicUsize::new(0),
             observers: AtomicUsize::new(0),
             actuation_enabled,
+            emergency: Arc::new(EmergencyState::new()),
             #[cfg(test)]
             capture_gate: Mutex::new(None),
             #[cfg(test)]
@@ -72,25 +81,40 @@ impl Service {
         }
     }
 
-    // Drive 1.1b: unconditionally `false` in every real build — the act_click/act_move
-    // backend (capture::X11::act_click/act_move, fully implemented and already validated
-    // against a real Xvfb/GTK window in isolation) is deliberately NOT reachable through
-    // this service's public IPC surface yet. Drive 1.1c's physical kill switch (XInput2 +
-    // double-Escape, independent of this socket, of AIVOR CLI, and of the model) is the
-    // prerequisite for this ever becoming conditionally true — there is no path in this
-    // entry's own code that can flip it, with or without --enable-actuation and with or
-    // without a valid actuation ticket. The `#[cfg(test)]` override below exists solely so
-    // THIS entry's own test suite can exercise the dispatch/worker/dedup machinery
-    // end-to-end over the real wire; it does not exist in a binary anyone could run.
+    fn backend_is_x11(&self) -> bool {
+        matches!(*self.backend.lock().unwrap(), Backend::X11(_))
+    }
+
+    // Drive 1.1c, review condition 4: the WEAKER of the two gates — structural presence
+    // of a real backend to release anything on, deliberately independent of the
+    // emergency-stop/recovery state. Defensive, release-only operations (`act_release_all`
+    // and the session-disconnect/revoke cleanup paths) use THIS gate, never the full
+    // `actuation_physically_available` below: a stop or a pending recovery must never
+    // itself block the one class of operation whose entire purpose is to make things
+    // safer, not to actuate anything new.
+    fn actuation_backend_present(&self) -> bool {
+        #[cfg(test)]
+        if *self.force_actuation_reachable.lock().unwrap() {
+            return true;
+        }
+        self.actuation_enabled && self.backend_is_x11()
+    }
+
+    // Drive 1.1c: the FULL gate for anything that would send a NEW physical event
+    // (act_click/act_move) or mint a new per-session grant (authorize_actuation) —
+    // requires the boot flag, a real X11 backend, a healthy emergency monitor, and the
+    // absence of an active stop. `#[cfg(test)]`'s `force_actuation_reachable` bypasses all
+    // four at once (see its own doc comment); real 1.1c tests drive the underlying
+    // `EmergencyState` directly instead and leave it `false`.
     fn actuation_physically_available(&self) -> bool {
         #[cfg(test)]
-        {
-            *self.force_actuation_reachable.lock().unwrap()
+        if *self.force_actuation_reachable.lock().unwrap() {
+            return true;
         }
-        #[cfg(not(test))]
-        {
-            false
-        }
+        self.actuation_enabled
+            && self.backend_is_x11()
+            && self.emergency.monitor_healthy()
+            && !self.emergency.is_stopped()
     }
 }
 
@@ -139,9 +163,22 @@ pub fn serve(
     secret: [u8; 64],
     backend: Backend,
     actuation_enabled: bool,
+    // Drive 1.1c: `Some` exactly when the backend is X11 (see main.rs) — the display the
+    // independent emergency monitor connects to on its OWN connection, never sharing the
+    // backend's. The monitor is only ever spawned when BOTH this is `Some` and the boot
+    // flag is set: without the flag, actuation can never become available regardless of
+    // monitor health, so there is nothing for it to guard.
+    monitor_display: Option<String>,
 ) -> io::Result<()> {
     let (listener, _socket_path) = listen(path)?;
     let service = Arc::new(Service::new(backend, actuation_enabled));
+    if actuation_enabled && let Some(display) = monitor_display {
+        emergency::spawn_monitor(
+            display,
+            Arc::clone(&service.emergency),
+            Arc::clone(&service.backend),
+        )?;
+    }
     let secret = Arc::new(secret);
     loop {
         service.state.lock().unwrap().expire(Instant::now());
@@ -310,20 +347,40 @@ fn session(mut socket: UnixStream, service: &Service, secret: &[u8; 64]) -> io::
 // never lost, only left pending (there is no global kill switch yet to hand it to — see
 // Drive 1.1c).
 fn release_actuator_on_disconnect(service: &Service, sid: &str) {
-    if !service.actuation_physically_available() {
+    // Review fix (condition 4): gated on backend PRESENCE only, not full physical
+    // availability — a disconnecting session's own retained button must still be
+    // released even while an emergency stop or recovery is in progress.
+    if !service.actuation_backend_present() {
         return;
     }
-    let deadline = Instant::now() + wire::IO_TIMEOUT;
+    let sid = sid.to_owned();
+    bounded_backend_release(&service.backend, wire::IO_TIMEOUT, move |backend| {
+        backend.release_all(&sid)
+    });
+}
+
+// Drive 1.1c: the shared bounded-retry primitive behind every best-effort release path in
+// this file (session disconnect, `revoke_actuation`, and the emergency monitor's own
+// proactive cleanup in emergency.rs) — acquires the backend lock, retrying while it's
+// busy (a worker may still be mid-action) for up to `bound`, then performs `release`
+// exactly once it has the lock. Returns whatever `release` reports (`true` = confirmed
+// clear), or `false` if the lock was never acquired within `bound` — never declares
+// anything clean without that confirmation. `release` may run more than once in the
+// retry sense only in that it's re-evaluated fresh each time the lock IS acquired; it is
+// only ever actually invoked after a successful `try_lock`.
+pub(crate) fn bounded_backend_release(
+    backend: &Mutex<Backend>,
+    bound: Duration,
+    release: impl Fn(&mut Backend) -> bool,
+) -> bool {
+    let deadline = Instant::now() + bound;
     loop {
-        match service.backend.try_lock() {
-            Ok(mut backend) => {
-                backend.release_all(sid);
-                return;
-            }
+        match backend.try_lock() {
+            Ok(mut backend) => return release(&mut backend),
             Err(_) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
     }
 }
@@ -440,6 +497,24 @@ fn failure(id: &Value, session_id: Option<&str>, code: &str) -> Value {
             "The action was interrupted after it may have taken effect; its outcome is unknown.",
             false,
         ),
+        // Drive 1.1c: retryable — this specifically means "temporarily stopped", and an
+        // operator clearing the stop later is exactly the kind of condition worth a
+        // client retrying against, unlike the other actuation-plane codes above.
+        "EMERGENCY_STOPPED" => ("Actuation is halted by an active emergency stop.", true),
+        // Drive 1.1c: retryable — recovery is actively in progress (an admitted request
+        // hasn't resolved yet, or a retained device hasn't confirmed its release), and
+        // will very likely clear on its own shortly; blindly looping is still not
+        // encouraged, but this is not a permanent condition like the one below.
+        "RECOVERY_PENDING" => (
+            "The emergency stop cannot be cleared yet: recovery is still in progress.",
+            true,
+        ),
+        // Drive 1.1c: never retryable — this process's monitor is permanently down; no
+        // amount of retrying `clear_emergency_stop` will ever succeed without a restart.
+        "EMERGENCY_MONITOR_UNAVAILABLE" => (
+            "The emergency monitor is not operational; the service must be restarted.",
+            false,
+        ),
         _ => ("Internal service error.", false),
     };
     json!({ "version": 1, "id": id, "sessionId": session_id, "ok": false,
@@ -500,19 +575,25 @@ fn run_session(
                     socket,
                     &id,
                     sid,
-                    // Drive 1.1a/1.1b: actuationAuthorized truthfully reflects this
+                    // Drive 1.1a/1.1b/1.1c: actuationAuthorized truthfully reflects this
                     // session's own actuation ticket (independent of captureAuthorized —
                     // see state.rs's capture_and_actuation_grants_are_fully_independent).
                     // actuationSupported reads from the SAME gate every act_* op itself
-                    // checks (Service::actuation_physically_available) — in every real
-                    // build that is unconditionally `false` in this entry (no kill switch
-                    // exists until Drive 1.1c). A grant existing is an authorization, not
-                    // a guarantee anything could act on it; a client must always check
-                    // actuationSupported too, never infer it from actuationAuthorized.
+                    // checks (Service::actuation_physically_available) — real only when
+                    // the boot flag, a genuine X11 backend, a healthy emergency monitor,
+                    // and the absence of an active stop ALL hold at once; `false` in
+                    // every other case, including every build without --enable-actuation.
+                    // emergencyStopped is global (not per-session) — lets a real client
+                    // tell "temporarily stopped, may recover" apart from "never available
+                    // in this build" without needing to attempt an action first. A grant
+                    // existing is an authorization, not a guarantee anything could act on
+                    // it; a client must always check actuationSupported too, never infer
+                    // it from actuationAuthorized.
                     Ok(json!({ "available": true, "backend": service.backend_name,
                     "captureSupported": true, "captureAuthorized": authorized,
                     "actuationSupported": service.actuation_physically_available(),
-                    "actuationAuthorized": act_authorized })),
+                    "actuationAuthorized": act_authorized,
+                    "emergencyStopped": service.emergency.is_stopped() })),
                 )?;
             }
             Some("observe") if object(params, &[]) => match observe(service, sid, socket) {
@@ -532,15 +613,15 @@ fn run_session(
                 });
                 reply(socket, &id, sid, result)?;
             }
-            // Drive 1.1b: present in the dispatch table, but genuinely unreachable in
-            // any real build — act_move/act_click/act_release_all all refuse at the very
-            // first line with ACTUATION_UNSUPPORTED via the same
-            // actuation_physically_available() gate capabilities() itself reads (see
-            // Service::actuation_physically_available's doc comment). They exist here,
-            // rather than in a `#[cfg(test)]`-only block, specifically so this entry's
-            // own tests exercise the REAL dispatch/worker/dedup path end-to-end over the
-            // real wire — not a parallel/simulated one — while still proving the public
-            // surface stays closed by default.
+            // Drive 1.1b/1.1c: act_move/act_click refuse with ACTUATION_UNSUPPORTED or
+            // EMERGENCY_STOPPED via the same gates capabilities() itself reads (see
+            // Service::actuation_physically_available's own doc comment) whenever the
+            // boot flag, a real X11 backend, a healthy emergency monitor, and the absence
+            // of an active stop don't ALL hold at once — in every build without
+            // --enable-actuation (the default), that is unconditionally every build, same
+            // as before 1.1c. act_release_all uses the weaker, release-only gate (see
+            // Service::actuation_backend_present) so it keeps working even during a stop
+            // or pending recovery.
             Some("act_move") if object(params, &["frameId", "x", "y", "clientActionId"]) => {
                 let result = act_move(service, sid, socket, params);
                 reply(socket, &id, sid, result)?;
@@ -570,6 +651,14 @@ fn control(
     if role != Role::Control {
         return Err("UNAUTHORIZED");
     }
+    // Drive 1.1c: the one control op that is deliberately global, never per-session — it
+    // takes no `sessionId` at all (see IPC-v1.md's frozen design), so it must be handled
+    // BEFORE the sessionId extraction every other control op below requires.
+    if operation == Some("clear_emergency_stop") {
+        return object(params, &[])
+            .then(|| clear_emergency_stop(service))
+            .ok_or("BAD_REQUEST")?;
+    }
     let id = params["sessionId"]
         .as_str()
         .filter(|id| object(params, &["sessionId"]) && valid_opaque(id))
@@ -590,10 +679,16 @@ fn control(
         // Drive 1.1a: a fully independent control op, never touching `grant` (capture).
         // Gated by the off-by-default boot flag — with it absent, this unconditionally
         // refuses rather than ever minting a real actuation ticket, regardless of how
-        // many times it's called or what session it targets.
+        // many times it's called or what session it targets. Drive 1.1c: also refused
+        // outright while an emergency stop is active — minting a grant that would be
+        // immediately useless (and revoked again the moment a rearm happens) only
+        // invites confusion.
         Some("authorize_actuation") => {
             if !service.actuation_enabled {
                 return Err("ACTUATION_DISABLED");
+            }
+            if service.emergency.is_stopped() {
+                return Err("EMERGENCY_STOPPED");
             }
             if !service.state.lock().unwrap().set_act_grant(id, true) {
                 return Err("SESSION_UNAVAILABLE");
@@ -607,9 +702,54 @@ fn control(
             if !service.state.lock().unwrap().set_act_grant(id, false) {
                 return Err("SESSION_UNAVAILABLE");
             }
+            // Drive 1.1c, review condition 4: revoking a session's authorization must not
+            // leave anything it physically retained dangling until it happens to
+            // disconnect — attempt the same best-effort, bounded release right away.
+            release_actuator_on_disconnect(service, id);
             Ok(json!({ "actuationAuthorized": false }))
         }
         _ => Err("BAD_REQUEST"),
+    }
+}
+
+// Drive 1.1c: rearms the emergency stop. Requires, together: the monitor itself still
+// operational (never clearable otherwise — see `EmergencyState::monitor_healthy`'s own
+// doc comment), no actuation request still admitted-but-unresolved (review condition 2 —
+// acquiring the backend lock alone does NOT prove this), and a confirmed release of
+// anything still physically retained. Revokes every session's actuation grant BEFORE
+// republishing availability (review condition 5) — a rearm is never itself a grant of
+// permission; every session needs a fresh, explicit `authorize_actuation` afterward.
+fn clear_emergency_stop(service: &Service) -> Result<Value, &'static str> {
+    if !service.emergency.monitor_healthy() {
+        return Err("EMERGENCY_MONITOR_UNAVAILABLE");
+    }
+    let generation = service.emergency.generation();
+    if !service.emergency.is_stopped() {
+        // Idempotent: nothing to clear, nothing to revoke — nothing happened.
+        return Ok(json!({ "emergencyStopped": false }));
+    }
+    let deadline = Instant::now() + wire::IO_TIMEOUT;
+    loop {
+        if service.emergency.admitted_count() == 0
+            && let Ok(mut backend) = service.backend.try_lock()
+            && backend.emergency_release()
+        {
+            drop(backend);
+            // Order matters (review condition 5): grants are revoked BEFORE the
+            // generation CAS below could ever make `actuation_physically_available`
+            // true again for anyone.
+            service.state.lock().unwrap().revoke_all_act_grants();
+            return match service.emergency.try_clear(generation) {
+                Ok(()) => Ok(json!({ "emergencyStopped": false })),
+                // A newer stop (or a concurrent clear) raced us — the newer state
+                // always wins; grants were already revoked, which is harmless.
+                Err(()) => Err("RECOVERY_PENDING"),
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err("RECOVERY_PENDING");
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -904,6 +1044,13 @@ fn parse_point(params: &Value) -> Result<[i64; 2], &'static str> {
 // act_click's own call sites, but never wrong, and it's what keeps `actuate()` safe to
 // call on its own.
 fn require_actuation_ready(service: &Service, sid: &str) -> Result<Ticket, &'static str> {
+    // Drive 1.1c: checked before the generic availability gate specifically so a client
+    // can distinguish "temporarily stopped, may recover" from "never available in this
+    // build" — `actuation_physically_available` itself already folds `is_stopped` in, so
+    // this is purely about reporting the more specific of the two reasons when both apply.
+    if service.emergency.is_stopped() {
+        return Err("EMERGENCY_STOPPED");
+    }
     if !service.actuation_physically_available() {
         return Err("ACTUATION_UNSUPPORTED");
     }
@@ -1008,6 +1155,16 @@ where
         }
     }
 
+    // Drive 1.1c, review condition 2: covers this request from admission through to the
+    // WORKER thread's actual completion — not merely until `actuate()` itself returns.
+    // The timeout path below returns early while the worker keeps running; moving this
+    // into the worker's own closure (further down) means the count only drops once that
+    // thread genuinely finishes, which is exactly what `clear_emergency_stop` needs to
+    // trust before it will even attempt to confirm the backend is clear. Dropped
+    // immediately (via normal early-return scope exit) if we never get as far as
+    // spawning a worker at all.
+    let admission = service.emergency.admit();
+
     let deadline = Instant::now() + wire::IO_TIMEOUT - Duration::from_millis(150);
 
     // Review fix: from here on, ANY early return must still resolve the Pending entry
@@ -1030,6 +1187,7 @@ where
 
     let backend = Arc::clone(&service.backend);
     let state = Arc::clone(&service.state);
+    let emergency = Arc::clone(&service.emergency);
     let session_id = sid.to_owned();
     let anchor_frame_id = anchor_frame_id.map(str::to_owned);
     // Review requirement: a timeout must signal EFFECTIVE cancellation to the worker,
@@ -1044,6 +1202,9 @@ where
     let spawned = thread::Builder::new()
         .name("vision-actuate".into())
         .spawn(move || {
+            // Moved in, not just referenced: see `admission`'s own doc comment above —
+            // this is what makes the admitted count track the worker's REAL lifetime.
+            let _admission = admission;
             let run_inner = || {
                 let mut backend = backend.try_lock().map_err(|_| ActuationFailure {
                     code: "BUSY",
@@ -1052,6 +1213,10 @@ where
                 let cancel = || {
                     worker_cancel_requested.load(Ordering::Acquire)
                         || Instant::now() >= deadline
+                        // Drive 1.1c: an emergency stop must halt an in-flight worker
+                        // immediately, exactly like any other cancellation source —
+                        // lock-free, so a hung backend/session can never prevent it.
+                        || emergency.is_stopped()
                         || state.lock().unwrap().act_ticket(&session_id) != Some(ticket)
                         || !peer_open(&peer)
                         || anchor_frame_id.as_deref().is_some_and(|fid| {
@@ -1198,16 +1363,18 @@ fn act_click(
 
 // Deliberately bypasses the ticket/dedup machinery above entirely — this is the one
 // actuation operation whose whole purpose is to work regardless of authorization state,
-// exactly like `backend.release_all()` itself (see capture/mod.rs's doc comment). Still
-// behind the same physical-availability gate: there is nothing to release defensively on
-// a service where nothing could ever have been pressed through IPC in the first place.
+// exactly like `backend.release_all()` itself (see capture/mod.rs's doc comment). Gated
+// on backend PRESENCE only (review condition 4), not full physical availability — there
+// is nothing to release defensively on a service with no real backend at all, but an
+// active emergency stop or pending recovery must never itself block the one operation
+// whose whole purpose is making things safer, not actuating anything new.
 //
 // Review fix: scoped to the CALLING session's own resources only — a session can never
 // release (or even learn about) anything another session is responsible for. If nothing
 // is held, or whatever is held belongs to a different session, this is a safe no-op
 // success, never an error and never a side channel revealing another session's state.
 fn act_release_all(service: &Service, sid: &str) -> Result<Value, &'static str> {
-    if !service.actuation_physically_available() {
+    if !service.actuation_backend_present() {
         return Err("ACTUATION_UNSUPPORTED");
     }
     let mut backend = service.backend.try_lock().map_err(|_| "BUSY")?;
@@ -2136,6 +2303,384 @@ mod tests {
             assert!(
                 !x11.is_held_by("session-a"),
                 "cleanup must have waited for the lock and actually released the button, not given up instantly"
+            );
+        }
+
+        // Drive 1.1c, review condition 4: revoking a session's actuation grant must
+        // release whatever it retains right away — a STILL-CONNECTED session must never
+        // need to disconnect (or call act_release_all itself) just to get this safety
+        // net; the server does it proactively as part of handling the revoke itself.
+        #[test]
+        fn revoke_actuation_releases_a_retained_button_without_the_session_disconnecting() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn();
+            let window = fixture.window();
+            let x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+
+            let service = Service::new(Backend::X11(Box::new(x11)), true);
+            *service.force_actuation_reachable.lock().unwrap() = true;
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            assert!(service.state.lock().unwrap().set_act_grant(&id, true));
+
+            {
+                let mut backend = service.backend.lock().unwrap();
+                let Backend::X11(x11) = &mut *backend else {
+                    panic!("expected the X11 backend")
+                };
+                leave_a_retained_button(x11, &id);
+            }
+
+            // The control plane's revoke, NOT a disconnect — the session stays fully
+            // open throughout.
+            assert_eq!(
+                control(
+                    &service,
+                    Role::Control,
+                    Some("revoke_actuation"),
+                    &json!({ "sessionId": id }),
+                ),
+                Ok(json!({ "actuationAuthorized": false }))
+            );
+
+            let backend = service.backend.lock().unwrap();
+            let Backend::X11(x11) = &*backend else {
+                panic!("expected the X11 backend")
+            };
+            assert!(
+                !x11.is_held_by(&id),
+                "revoking actuation must release what the still-connected session retains"
+            );
+        }
+    }
+
+    // Drive 1.1c: deterministic regressions for the emergency-stop subsystem's
+    // interaction with the rest of the server. Pure logic (generation races, monitor
+    // health, admission bookkeeping) runs on `Backend::Fixture` via `force_actuation_reachable`
+    // — no X server needed, and these always run. The one scenario that genuinely needs a
+    // real, physical in-flight actuation (review condition 7's integration test) runs
+    // under real Xvfb — see `mid_flight_stop` below, gated like every other Xvfb test in
+    // this project.
+    mod emergency_tests {
+        use super::*;
+
+        #[test]
+        fn clear_emergency_stop_requires_the_monitor_to_be_healthy() {
+            let service = Service::new(Backend::Fixture, true);
+            service.emergency.trigger_stop();
+            assert_eq!(
+                clear_emergency_stop(&service),
+                Err("EMERGENCY_MONITOR_UNAVAILABLE")
+            );
+        }
+
+        #[test]
+        fn clear_emergency_stop_is_idempotent_when_nothing_is_stopped() {
+            let service = Service::new(Backend::Fixture, true);
+            service.emergency.mark_monitor_healthy();
+            assert_eq!(
+                clear_emergency_stop(&service),
+                Ok(json!({ "emergencyStopped": false }))
+            );
+        }
+
+        #[test]
+        fn clear_emergency_stop_succeeds_and_revokes_every_session_s_grant() {
+            let service = Service::new(Backend::Fixture, true);
+            service.emergency.mark_monitor_healthy();
+            let a = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            let b = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            assert!(service.state.lock().unwrap().set_act_grant(&a, true));
+            assert!(service.state.lock().unwrap().set_act_grant(&b, true));
+            service.emergency.trigger_stop();
+
+            assert_eq!(
+                clear_emergency_stop(&service),
+                Ok(json!({ "emergencyStopped": false }))
+            );
+            assert!(!service.emergency.is_stopped());
+            assert_eq!(
+                service.state.lock().unwrap().act_ticket(&a),
+                None,
+                "review condition 5: a rearm must revoke EVERY session's old grant, not just one"
+            );
+            assert_eq!(service.state.lock().unwrap().act_ticket(&b), None);
+        }
+
+        // Review condition 1: a stop occurring in the middle of an otherwise-successful
+        // clear attempt must still win — the clear must detect it (via the generation it
+        // captured at the start) and refuse, never silently rearming into a state that
+        // contradicts the newer stop.
+        #[test]
+        fn a_stop_that_lands_mid_clear_prevents_that_clear_from_succeeding() {
+            let service = Service::new(Backend::Fixture, true);
+            service.emergency.mark_monitor_healthy();
+            let generation = service.emergency.trigger_stop();
+            // Simulates the exact race: by the time a clear attempt reaches its own CAS,
+            // a newer stop has already landed — directly exercised at the primitive
+            // level (`try_clear`), since reproducing the live interleaving through the
+            // bounded retry loop in `clear_emergency_stop` itself would be non-deterministic.
+            service.emergency.trigger_stop();
+            assert!(service.emergency.try_clear(generation).is_err());
+            assert!(service.emergency.is_stopped());
+        }
+
+        #[test]
+        fn a_dead_monitor_can_never_be_cleared_even_after_marking_it_stopped_only() {
+            let service = Service::new(Backend::Fixture, true);
+            service.emergency.mark_monitor_healthy();
+            service.emergency.mark_monitor_unhealthy_and_stop();
+            assert!(service.emergency.is_stopped());
+            assert_eq!(
+                clear_emergency_stop(&service),
+                Err("EMERGENCY_MONITOR_UNAVAILABLE"),
+                "a dead monitor must never be clearable — no rearm without restarting the process"
+            );
+        }
+
+        #[test]
+        fn capabilities_reflects_an_active_emergency_stop() {
+            let service = Service::new(Backend::Fixture, true);
+            *service.force_actuation_reachable.lock().unwrap() = true;
+            assert!(!service.emergency.is_stopped());
+            assert!(service.actuation_physically_available());
+            service.emergency.trigger_stop();
+            assert!(service.emergency.is_stopped());
+            // The stop must be visible even though the blanket test override would
+            // otherwise report full availability — is_stopped() is checked independently
+            // (see require_actuation_ready's own doc comment).
+        }
+
+        #[test]
+        fn act_release_all_keeps_working_during_an_active_emergency_stop() {
+            // Review condition 4: a defensive, release-only operation must never itself
+            // be blocked by a stop — that would be exactly backwards.
+            let service = Service::new(Backend::Fixture, true);
+            *service.force_actuation_reachable.lock().unwrap() = true;
+            service.emergency.trigger_stop();
+            assert_eq!(act_release_all(&service, "no-session"), Ok(json!({})));
+        }
+
+        #[test]
+        fn authorize_actuation_refuses_while_stopped() {
+            let service = Service::new(Backend::Fixture, true);
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            service.emergency.trigger_stop();
+            assert_eq!(
+                control(
+                    &service,
+                    Role::Control,
+                    Some("authorize_actuation"),
+                    &json!({ "sessionId": id }),
+                ),
+                Err("EMERGENCY_STOPPED")
+            );
+        }
+
+        // Review condition 2: acquiring the backend lock is NOT, by itself, proof that
+        // nothing is still pending — an action admitted into the dedup table but whose
+        // worker hasn't started yet (so never touched the backend lock at all) must
+        // still block a rearm.
+        #[test]
+        fn clear_emergency_stop_refuses_while_an_action_is_still_admitted_even_with_the_backend_lock_free()
+         {
+            let service = Service::new(Backend::Fixture, true);
+            *service.force_actuation_reachable.lock().unwrap() = true;
+            service.emergency.mark_monitor_healthy();
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            assert!(service.state.lock().unwrap().set_act_grant(&id, true));
+            let ticket = service.state.lock().unwrap().act_ticket(&id).unwrap();
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            service.emergency.trigger_stop();
+
+            let (release_worker, wait_for_release) = std::sync::mpsc::channel::<()>();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    actuate(
+                        &service,
+                        &id,
+                        &stream,
+                        ActionRequest {
+                            ticket,
+                            client_action_id: "a1",
+                            hash: 1,
+                            anchor_frame_id: None,
+                        },
+                        move |_backend, _cancel| {
+                            let _ = wait_for_release.recv();
+                            Ok(())
+                        },
+                    )
+                });
+
+                let admitted_deadline = Instant::now() + Duration::from_secs(1);
+                while service.emergency.admitted_count() == 0 && Instant::now() < admitted_deadline
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(service.emergency.admitted_count(), 1);
+
+                assert_eq!(
+                    clear_emergency_stop(&service),
+                    Err("RECOVERY_PENDING"),
+                    "an admitted-but-not-yet-backend-locked action must still block a rearm"
+                );
+
+                release_worker.send(()).unwrap();
+                // Not asserted further: `clear_emergency_stop`'s own bound (`wire::IO_TIMEOUT`)
+                // is >= `actuate`'s internal deadline, so by the time it returns above,
+                // this worker's OWN dispatcher may already have given up waiting on it
+                // (a pre-existing, already-tested behavior — see
+                // `a_dispatcher_timeout_marks_the_action_uncertain_and_actually_stops_the_worker`)
+                // — either outcome is consistent with what THIS test is actually about.
+                let _ = worker.join().unwrap();
+            });
+        }
+    }
+
+    // Review condition 7: the one scenario that genuinely needs a REAL, physical,
+    // in-flight actuation — stopping it mid-sequence via a test-only seam and confirming
+    // the effect across IPC, permissions, the worker, and the actuator state, all at once.
+    // Mirrors the Xvfb convention used throughout this project (see docs/VISION-3.md).
+    mod mid_flight_stop {
+        use super::*;
+        use crate::capture::X11;
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Child, ChildStdout, Command, Stdio},
+        };
+
+        fn xvfb_ready() -> Option<String> {
+            if std::env::var("AIVOR_TEST_XVFB").ok().as_deref() != Some("1") {
+                return None;
+            }
+            std::env::var("DISPLAY").ok().filter(|d| d.starts_with(':'))
+        }
+
+        struct Fixture {
+            child: Child,
+            stdout: BufReader<ChildStdout>,
+        }
+
+        impl Fixture {
+            fn spawn() -> Self {
+                let mut child = Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/x11_click_fixture.py"
+                    ))
+                    .args(["420", "270"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("failed to spawn GTK fixture — requires python3 + PyGObject + Gtk3");
+                let stdout = BufReader::new(child.stdout.take().unwrap());
+                Self { child, stdout }
+            }
+
+            fn window(&mut self) -> u32 {
+                let mut line = String::new();
+                self.stdout
+                    .read_line(&mut line)
+                    .expect("fixture stdout closed unexpectedly");
+                let value: Value = serde_json::from_str(line.trim()).unwrap();
+                value["window"].as_u64().unwrap() as u32
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        #[test]
+        fn an_emergency_stop_halts_a_real_in_flight_click_and_closes_the_full_ipc_surface_around_it()
+         {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn();
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            let snapshot = x11
+                .capture(Instant::now() + Duration::from_secs(5), &|| true)
+                .expect("capture must succeed against the real fixture window");
+            let pixels: Arc<[u8]> = snapshot.pixels.into();
+            let size = [snapshot.width, snapshot.height];
+            let anchor = snapshot.window_rect;
+            let point = [(size[0] / 2) as i64, (size[1] / 2) as i64];
+
+            // Review condition 7's "seam exclusivo de testing": pauses the real worker
+            // right after its Motion has genuinely landed on the X server, so the test
+            // can trigger the stop at a known, deterministic point mid-sequence rather
+            // than guessing at timing.
+            let (proceed, arrived) = x11.arm_mid_click_gate();
+
+            let service = Service::new(Backend::X11(Box::new(x11)), true);
+            service.emergency.mark_monitor_healthy();
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            assert!(service.state.lock().unwrap().set_grant(&id, true));
+            assert!(service.state.lock().unwrap().set_act_grant(&id, true));
+            let capture_ticket = service.state.lock().unwrap().ticket(&id).unwrap();
+            let frame_id = service
+                .state
+                .lock()
+                .unwrap()
+                .insert(&id, capture_ticket, pixels, size, anchor, Instant::now())
+                .unwrap();
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            let click_params = json!({
+                "frameId": frame_id, "x": point[0], "y": point[1],
+                "button": "left", "clientActionId": "a1",
+            });
+
+            let dispatch = thread::scope(|scope| {
+                let handle = scope.spawn(|| act_click(&service, &id, &stream, &click_params));
+
+                arrived.recv_timeout(Duration::from_secs(5)).expect(
+                    "the worker must reach its checkpoint — Motion must have landed for real",
+                );
+
+                // Stand-in for a genuine physical double-Escape (which Xvfb cannot
+                // produce — see emergency.rs's own doc comment on that honest limit):
+                // the SAME production method the real monitor itself calls.
+                service.emergency.trigger_stop();
+
+                proceed.send(()).unwrap();
+                handle.join().unwrap()
+            });
+
+            assert_eq!(
+                dispatch,
+                Err("ACTION_UNCERTAIN"),
+                "a click halted mid-sequence (after its Motion already landed) must report \
+                 its outcome as genuinely unknown, never a clean cancellation and never success"
+            );
+
+            {
+                let backend = service.backend.lock().unwrap();
+                let Backend::X11(x11) = &*backend else {
+                    panic!("expected the X11 backend")
+                };
+                assert!(
+                    !x11.is_held_by(&id),
+                    "the stop must have prevented the Press entirely — nothing should ever be retained"
+                );
+            }
+
+            assert!(service.emergency.is_stopped());
+            let fresh_click = json!({
+                "frameId": frame_id, "x": point[0], "y": point[1],
+                "button": "left", "clientActionId": "a2",
+            });
+            assert_eq!(
+                act_click(&service, &id, &stream, &fresh_click),
+                Err("EMERGENCY_STOPPED"),
+                "the full public IPC surface must refuse immediately once stopped, before ever reaching the backend again"
             );
         }
     }

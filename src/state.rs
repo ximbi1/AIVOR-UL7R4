@@ -188,6 +188,19 @@ impl State {
         self.sessions.get(id)?.act_grant
     }
 
+    // Drive 1.1c: called ONLY by a confirmed, successful emergency rearm
+    // (`clear_emergency_stop`) — revokes every open session's actuation grant
+    // unconditionally, before availability is republished. "Tras el rearme, cada sesión
+    // necesita una nueva autorización explícita": an old ticket must never silently
+    // survive a stop/clear cycle, so this never checks whether a session even had one —
+    // it simply ensures none does, same effect as calling `set_act_grant(id, false)` for
+    // every session, without needing each session's id individually.
+    pub fn revoke_all_act_grants(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.act_grant = None;
+        }
+    }
+
     // Review fix: a clientActionId, once used by a session, is claimed PERMANENTLY for
     // that session — never just "for its generation". The previous version treated a
     // record whose stored ticket didn't match the CURRENT ticket as `Fresh`, meaning a

@@ -525,41 +525,264 @@ allá de `deadline` se trata igual que una expiración genuina de `recv_timeout`
 casos colapsan al mismo `ACTION_UNCERTAIN` no reintentable, eliminando la ambigüedad
 sin tocar el resto del diseño de cancelación cooperativa.
 
-## Diseño congelado para PRs futuros (no implementado todavía)
+## Drive 1.1c — parada de emergencia y habilitación segura del backend
 
-Puntos identificados en la revisión de 1.1a, todos ya implementados en 1.1b (ver arriba):
+Cierra, con código real y pruebas, los dos puntos que 1.1a/1.1b dejaron deliberadamente
+congelados (ver más abajo) — y es la primera entrega en la que `act_click`/`act_move`
+pueden llegar a ser alcanzables de verdad por el IPC público, nunca por defecto.
+
+### Componentes y su relación
+
+```
+┌─────────────────────┐      lock-free       ┌──────────────────────────┐
+│  EmergencyMonitor     │ ──── AtomicU64 ────▶│  EmergencyState           │
+│  (hilo propio,        │      (packed:        │  packed (generación+stop)│
+│  conexión X11 propia, │       generación+     │  monitor_healthy         │
+│  XInput2 raw events)  │       bit de parada)  │  admitted (contador)     │
+└─────────┬─────────────┘                       └──────────────────────────┘
+          │ al disparar: trigger_stop() +                  │   ▲
+          │ hilo de limpieza independiente,                │   │ lectura sin lock
+          │ nunca bloqueante                                ▼   │
+┌─────────────────────┐                          ┌──────────────────────┐
+│ Backend::X11         │◀──── Mutex<Backend> ────│ actuate()'s worker     │
+│ emergency_release     │     (mismo lock que      │ cancel() closure       │
+│ (ignora propietario) │      ya serializa         │ (gana un término más:  │
+└─────────┬─────────────┘     captura+actuación)   │ emergency.is_stopped())│
+          │                                         └──────────────────────┘
+          ▼
+┌─────────────────────┐
+│ State                │  revoke_all_act_grants — usado SOLO por un rearme
+│ (por sesión, sin      │  confirmado, antes de volver a publicar disponibilidad
+│  cambios de mecanismo)│
+└─────────────────────┘
+```
+
+Dos primitivas lock-free en `EmergencyState` (`src/emergency.rs`), consultables desde
+cualquier hilo sin bloquear nunca entre sí — satisface literalmente "la parada debe
+funcionar aunque el actuador, AIVOR CLI o el cliente IPC estén bloqueados":
+
+- **`packed: AtomicU64`** — empaqueta `(generación, bit de parada)` en un único entero,
+  actualizado por compare-exchange. Una parada nueva (`trigger_stop`) siempre incrementa
+  la generación y fija el bit, sin ninguna precondición que pueda hacerla fallar. Un
+  rearme (`try_clear`) solo tiene éxito si la generación sigue siendo EXACTAMENTE la que
+  observó al empezar — cualquier parada nueva (o un rearme concurrente ya completado)
+  invalida el intento, nunca al revés. Esto es lo que garantiza, sin ningún mutex, que
+  **"una parada nueva siempre debe prevalecer sobre cualquier rearme anterior"**.
+- **`monitor_healthy: AtomicBool`** — arranca en `false` y solo se publica `true` una vez
+  que el hilo del monitor ha completado de verdad sus propias comprobaciones de arranque
+  (conexión, negociación de versión XInput2, selección de eventos, descubrimiento del
+  keycode de Escape). Cualquier fallo posterior la vuelve a poner `false` de forma
+  **permanente** — no hay reinicio automático del monitor en esta entrega; recuperarse
+  exige reiniciar el proceso.
+- **`admitted: AtomicU64`** — contador explícito de solicitudes de actuación admitidas en
+  la tabla de deduplicación pero aún no resueltas, con una guarda RAII
+  (`AdmissionGuard`) que lo decrementa al soltarse. Cubre la VENTANA COMPLETA desde la
+  admisión hasta que el hilo worker termina — no solo hasta que `actuate()` devuelve (el
+  camino de timeout del despachador devuelve antes de que el worker termine de verdad).
+  Esto es deliberado: **adquirir el `Mutex<Backend>` nunca demuestra por sí solo que no
+  hay ninguna solicitud admitida pendiente de ejecución** — existe una ventana real entre
+  "admitida" y "el worker ha arrancado y tomado el lock" en la que el lock está
+  simplemente libre, pero la solicitud sigue muy pendiente.
+
+### Máquina de estados
+
+| Estado | Condición | `actuationSupported` | `clear_emergency_stop` |
+|---|---|---|---|
+| **Idle** | `!is_stopped() && monitor_healthy()` | depende del resto de condiciones (flag de arranque + backend X11) | N/A |
+| **Stopped** | `is_stopped() == true` | `false` siempre | Falla con `RECOVERY_PENDING` mientras `admitted_count() != 0` o el backend no confirme estar libre; si tiene éxito, vuelve a **Idle** |
+| **MonitorDown** | `monitor_healthy() == false` (coexiste siempre con Stopped — `mark_monitor_unhealthy_and_stop` fija ambos a la vez) | `false` siempre | Falla siempre con `EMERGENCY_MONITOR_UNAVAILABLE` — requiere reiniciar el proceso |
+
+Transiciones:
+
+- **Idle → Stopped**: doble Escape físico detectado por el monitor, o el propio monitor
+  detecta su conexión caída (en ese caso entra también en `MonitorDown` a la vez, vía
+  `mark_monitor_unhealthy_and_stop`).
+- **Stopped → Idle (rearme)**: únicamente vía el control op `clear_emergency_stop`
+  (sin `sessionId`, global). Todo bajo el mismo patrón de reintento acotado
+  (`wire::IO_TIMEOUT`) ya usado por la limpieza de 1.1b:
+  1. `monitor_healthy()` debe ser `true`.
+  2. `admitted_count()` debe leer `0`.
+  3. Se adquiere el `Mutex<Backend>` y se llama `emergency_release()` (ignora
+     propietario); debe confirmar `held == None`.
+  4. Solo entonces: `State::revoke_all_act_grants()` — **antes** de la operación 5 — y
+     después el `try_clear(generación_observada)`. Si éste falla (una parada nueva lo
+     adelantó), se devuelve `RECOVERY_PENDING`; las autorizaciones ya revocadas no suponen
+     ningún problema (una sesión simplemente vuelve a pedir autorización).
+- No existe ninguna transición automática de vuelta a Idle.
+
+### Independencia del monitor (hilo propio, nunca bloqueante)
+
+El monitor abre su **propia** conexión X11 (nunca comparte la del backend de
+captura/actuación) y corre en un hilo dedicado. Al detectar el gesto o un fallo fatal,
+hace solo dos cosas, ambas lock-free o no bloqueantes: `trigger_stop()` y lanzar un hilo
+de limpieza **independiente y de usar-y-tirar** (`spawn_emergency_cleanup`) que intenta
+`emergency_release()` de forma acotada — nunca inline, nunca esperado por el monitor.
+Esto es lo que permite que el monitor siga observando el SIGUIENTE gesto aunque la
+limpieza tarde o un worker esté colgado.
+
+### Detección física vs. sintética (XInput2)
+
+Suscripción a `XI_RawKeyPress` sobre el root window para `XIAllDevices` (los eventos
+*raw* solo se entregan así, nunca por dispositivo específico). Para cada pulsación de
+Escape candidata:
+
+- **Autorrepetición**: se usa el bit `KEY_REPEAT` que el propio servidor X incluye en el
+  evento — una pulsación mantenida nunca cuenta como una segunda pulsación deliberada, sin
+  necesidad de rastrear nuestras propias liberaciones de tecla.
+- **Clasificación de dispositivo**: `XIQueryDevice(sourceid)` se consulta **en el
+  momento**, nunca desde una caché tomada al arrancar — así ni un `deviceid` reciclado
+  tras un hotplug ni un dispositivo que aparece más tarde en la sesión pueden
+  clasificarse mal. Se considera sintético (excluido) solo si el nombre del dispositivo
+  contiene la subcadena `"XTEST"` — convención estable de X.Org (mismo mecanismo que la
+  auditoría de Freefall ya documentó). **Fail-open**: cualquier fallo al verificar
+  (consulta fallida, dispositivo desaparecido) se trata como físico — una parada de más
+  es siempre la dirección seguridad-primero; ignorar en silencio una emergencia real por
+  un fallo transitorio de consulta no lo es.
+- La lógica del gesto en sí (ventana de tiempo, ignorar repeticiones/sintéticos) vive en
+  `EscapeGestureDetector`, una estructura pura sin ninguna dependencia de X11 — ver
+  Validación.
+
+**Límite honesto, no resoluble en este diseño**: la exclusión se basa en la identidad del
+dispositivo a nivel de XInput2. Un proceso local con privilegios suficientes que inyecte
+eventos por debajo de X11 (p. ej. un dispositivo `uinput` a nivel de kernel) sería
+indistinguible de una pulsación física real para cualquier monitor que opere por encima
+del servidor X — límite del modelo de confianza de X11 mismo, no un defecto de esta
+implementación.
+
+### Limpieza de dispositivos durante la parada/recuperación
+
+`X11::emergency_release` es el gemelo de `release_all` sin comprobación de propietario,
+reservado exclusivamente a esta ruta (nunca expuesto por sesión vía IPC). Las operaciones
+puramente defensivas (`act_release_all`, la limpieza al desconectar una sesión, y la
+nueva limpieza disparada por `revoke_actuation` — ver más abajo) usan ahora una puerta
+**más débil** (`Service::actuation_backend_present`, solo exige flag de arranque + backend
+X11 real) en vez de la puerta completa (`actuation_physically_available`, que además
+exige monitor sano y ausencia de parada) — de modo que una parada activa o una
+recuperación pendiente nunca bloquean justo la operación cuyo propósito es hacer las
+cosas más seguras, nunca actuar sobre algo nuevo.
+
+**Novedad de 1.1c**: `revoke_actuation` ya no se limita a borrar el ticket de la sesión —
+intenta además, de forma acotada y best-effort, liberar lo que esa sesión retenga en ese
+mismo momento, sin esperar a que se desconecte. Invalidar la autorización inmediatamente
+NUNCA se confunde con haber completado físicamente la liberación: ambas quedan
+registradas y verificadas por separado (ver Validación).
+
+### Habilitación del IPC
+
+`Service::actuation_physically_available()` deja de estar fijada a `false`/solo-test:
+
+```
+actuation_enabled           (flag de arranque --enable-actuation, sin cambios)
+  && backend_is_x11          (Backend::Fixture nunca es compatible)
+  && emergency.monitor_healthy()
+  && !emergency.is_stopped()
+```
+
+`require_actuation_ready` comprueba `is_stopped()` ANTES que esta condición compuesta,
+específicamente para poder devolver el código más preciso (`EMERGENCY_STOPPED`, no
+`ACTUATION_UNSUPPORTED`) cuando la parada es la causa — permite a un cliente real
+distinguir "temporalmente parado, puede recuperarse" de "nunca disponible en este build".
+`capabilities` gana `emergencyStopped: bool` (global, no por sesión). Con el flag de
+arranque ausente (el único caso que existe hoy en producción sin cambios de operador),
+nada de esto es observable: `actuationSupported` sigue siendo `false` siempre —
+compatibilidad con el cliente real de AIVOR CLI verificada sin cambios
+(`tests/node_compatibility.rs`).
+
+`authorize_actuation` también se rehúsa con `EMERGENCY_STOPPED` mientras la parada esté
+activa — conceder un ticket que quedaría sin efecto inmediatamente (y sería revocado de
+nuevo en cualquier rearme posterior) solo invita a confusión.
+
+### Nuevos códigos de error
+
+| Código | `retryable` | Motivo |
+|---|---|---|
+| `EMERGENCY_STOPPED` | `true` | Actuación detenida por una parada de emergencia activa. |
+| `RECOVERY_PENDING` | `true` | `clear_emergency_stop` rehusado: recuperación todavía en curso (solicitud admitida sin resolver, o dispositivo retenido sin confirmar liberación). |
+| `EMERGENCY_MONITOR_UNAVAILABLE` | `false` | El monitor de este proceso no está operativo; ningún reintento de `clear_emergency_stop` tendrá éxito sin reiniciar el servicio. |
+
+### Validación
+
+- **Lógica pura del gesto, sin servidor X** (`emergency::tests::gesture_detector`):
+  doble pulsación real dentro de la ventana dispara; una sola pulsación nunca dispara;
+  fuera de ventana no dispara pero la segunda pulsación reinicia la cuenta; una ráfaga de
+  autorrepetición es invisible y nunca sustituye a una segunda pulsación deliberada; una
+  pulsación sintética (no física) también es invisible, sola o entre dos pulsaciones
+  reales.
+- **Primitivas de `EmergencyState`** (`emergency::tests::emergency_state`): arranca
+  no-sana y no-parada; `trigger_stop` siempre avanza la generación y fija el bit incluso
+  llamado dos veces seguidas; `try_clear` solo tiene éxito contra la generación exacta
+  observada; **una parada nueva que aterriza mientras un rearme está en curso siempre
+  gana** (condición 1, probada explícitamente); un monitor marcado no-sano queda detenido
+  de forma permanente; la guarda de admisión cuenta correctamente vía RAII.
+- **Regresión real bajo Xvfb, exclusión XTEST** (`emergency::xvfb_tests`): el monitor
+  real, contra un servidor X genuino, se vuelve sano; una doble-Escape enviada vía
+  `xtest_fake_input` (el mismo mecanismo que usa el propio `act_click`) nunca dispara la
+  parada — prueba la clasificación de dispositivo real, no simulada.
+- **Integración real de extremo a extremo** (`server::tests::mid_flight_stop`): un
+  `act_click` real, en curso contra una ventana GTK real bajo Xvfb, se pausa
+  deterministamente justo después de que su Motion aterrice de verdad en el servidor (vía
+  un seam exclusivo de pruebas, `X11::arm_mid_click_gate` — nunca con tiempos de espera
+  fijos); se dispara la parada con la MISMA función de producción que usa el monitor real
+  (`trigger_stop`, no una simulación); se confirma que el resultado por IPC es
+  `ACTION_UNCERTAIN` (nunca éxito ni una cancelación limpia), que ningún botón queda
+  retenido (el Press nunca llegó a enviarse), y que una nueva solicitud inmediatamente
+  después se rehúsa con `EMERGENCY_STOPPED` sin tocar el backend.
+- **Regresiones deterministas adicionales** (`server::tests::emergency_tests`): rearme
+  exige monitor sano; rearme es idempotente si no hay parada activa; rearme con éxito
+  revoca el grant de **todas** las sesiones abiertas, no solo una; una parada que aterriza
+  en mitad de un rearme lo invalida; un monitor muerto nunca puede rearmarse;
+  `capabilities` refleja la parada incluso bajo el override de pruebas;
+  `act_release_all` sigue funcionando durante una parada activa; `authorize_actuation` se
+  rehúsa mientras está parado; un rearme se rehúsa mientras una acción sigue admitida
+  **incluso con el lock del backend libre** (condición 2, probada explícitamente).
+- **Limpieza por `revoke_actuation` sin desconexión** (`server::tests::disconnect_cleanup`):
+  una sesión que sigue conectada, tras ser revocada por el plano de control, ve liberado
+  lo que retenía sin necesidad de desconectarse ni de llamar `act_release_all` ella misma.
+- **Límite de validación reconocido, no disimulado**: ningún mecanismo disponible bajo
+  Xvfb permite generar una pulsación que NO esté, a nivel de dispositivo XInput2,
+  etiquetada como XTEST — toda inyección sintética en este entorno pasa por
+  `xtest_fake_input`. Esto permite probar de extremo a extremo la mitad "negativa" de la
+  garantía (ver arriba) pero no la mitad "positiva" (que una pulsación genuinamente física
+  dispare la parada) sin hardware real o acceso a `uinput`; esa mitad queda cubierta, tan
+  honestamente como es posible sin ello, por la lógica pura del gesto más la integración
+  que dispara el mismo `trigger_stop()` de producción que usaría el monitor real.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- `cargo test --locked`: 46 (1.1b) + 24 nuevos = 70 en total bajo Xvfb; cero regresión.
+- Regresión completa de Vision + cliente real de AIVOR CLI (24 pruebas) sin cambios.
+- Smoke manual del binario real compilado con `--enable-actuation` contra un display Xvfb
+  real: `capabilities.actuationSupported` pasa a `true` en cuanto el monitor real se
+  vuelve sano, sin ninguna intervención adicional.
+
+## Diseño congelado — estado final
+
+Los dos puntos que 1.1a dejó pendientes y 1.1b congeló quedan resueltos en esta entrega:
 
 1. ~~**Protección frente al reenvío de solicitudes antiguas bajo una nueva generación de
-   autorización.**~~ **Implementado y corregido en 1.1b** — ver sección de Deduplicación.
+   autorización.**~~ **Implementado y corregido en 1.1b.**
 2. ~~**Cancelación efectiva del worker al alcanzar su deadline.**~~ **Implementado en
-   1.1b** — ver «Cancelación cooperativa real» arriba, verificado de extremo a extremo
-   contra un timeout real, no simulado.
-3. **Prohibición del rearme mientras existan operaciones antiguas o recursos pendientes de
-   liberar.** `clear_emergency_stop` (1.1c) no debe poder ejecutarse mientras haya
-   workers de actuación todavía en curso o recursos (teclas/botones) retenidos sin
-   liberar — el rearme debe esperar (o forzar) esa liberación primero, nunca reabrir el
-   permiso de actuar con retenciones físicas aún pendientes. Sigue pendiente: 1.1b no
-   tiene ningún concepto de "rearme" todavía.
-4. **Si el monitor de emergencia deja de funcionar, la actuación debe deshabilitarse de
-   forma segura.** El hilo de monitorización XInput2 (1.1c) es, por diseño, la única
-   garantía de parada independiente de AIVOR CLI/IPC/modelo. Si ese hilo muere, se
-   desconecta de X11, o deja de poder leer eventos raw, el servicio debe tratarlo como un
-   fallo de seguridad y deshabilitar la actuación (equivalente a una parada de emergencia
-   permanente hasta reinicio), nunca continuar operando "como si" el kill-switch siguiera
-   activo. Sigue pendiente: no existe ningún monitor todavía en 1.1b.
+   1.1b.**
+3. ~~**Prohibición del rearme mientras existan operaciones antiguas o recursos
+   pendientes de liberar.**~~ **Implementado en 1.1c** — ver «Máquina de estados» y
+   «Validación» arriba.
+4. ~~**Si el monitor de emergencia deja de funcionar, la actuación debe deshabilitarse de
+   forma segura.**~~ **Implementado en 1.1c** — `mark_monitor_unhealthy_and_stop`.
+
+No implementado todavía, explícitamente fuera de alcance de 1.1c: teclado, escritura,
+scroll, actuación AT-SPI. Ningún cambio en AIVOR CLI ni Runtime 2.2.
 
 ## Atribución
 
-**Sin nuevas entradas en `THIRD_PARTY_NOTICES.md` en esta entrega.** El backend XTest de
-1.1b se implementó directamente contra el protocolo XTEST público (vía `x11rb`, ya
-dependencia del proyecto desde Vision 3) usando conocimiento general del protocolo, **sin
-leer ni portar el código Rust real de Freefall para esta parte** (`XTestInput`/
-`keysyms.rs`/`monitor.rs` de la auditoría original) — el diseño está *informado* por los
-patrones que esa auditoría describió (seguimiento de botones retenidos, verificación de
-objetivo, etc.), pero el código en sí es nuevo, no adaptado. Si una fase posterior
-(1.1c en adelante) sí porta código Freefall concreto línea por línea, esa entrega añadirá
-su propia fila a `THIRD_PARTY_NOTICES.md` en ese momento, con la misma disciplina que
-Vision 3 ya estableció — no se declara una atribución que no corresponde.
+**Sin nuevas entradas en `THIRD_PARTY_NOTICES.md` en esta entrega (tampoco en 1.1c).** El
+backend XTest de 1.1b, y el monitor XInput2 de 1.1c, se implementaron directamente contra
+los protocolos públicos XTEST/XInput2 (vía `x11rb`, ya dependencia del proyecto desde
+Vision 3) usando conocimiento general del protocolo, **sin leer ni portar el código Rust
+real de Freefall para ninguna de las dos partes** (`XTestInput`/`keysyms.rs`/`monitor.rs`
+de la auditoría original) — el diseño está *informado* por los patrones que esa auditoría
+describió (seguimiento de botones retenidos, verificación de objetivo, exclusión de
+dispositivos XTEST en la monitorización de entrada, etc.), pero el código en sí es nuevo,
+no adaptado. Si una fase posterior sí porta código Freefall concreto línea por línea, esa
+entrega añadirá su propia fila a `THIRD_PARTY_NOTICES.md` en ese momento, con la misma
+disciplina que Vision 3 ya estableció — no se declara una atribución que no corresponde.
 
 ## Archivos de 1.1a (histórico)
 
@@ -585,3 +808,23 @@ tests), `docs/IPC-v1.md` (nuevas operaciones), este documento.
 
 **Sin tocar**: `src/fixture.rs`, `src/wire.rs`, `src/main.rs`, cualquier fichero de
 `AIVOR_CLI/`, cualquier fichero de Runtime 2.2, `THIRD_PARTY_NOTICES.md`.
+
+## Archivos de esta entrega (1.1c)
+
+**Nuevo**: `src/emergency.rs` (`EmergencyState`, `EscapeGestureDetector`, hilo monitor
+XInput2, limpieza de emergencia, tests puros + Xvfb).
+
+**Modificados**: `Cargo.toml` (feature `xinput`), `src/main.rs` (captura el display para
+el monitor, lo pasa a `serve`), `src/server.rs` (`Service::emergency`,
+`actuation_backend_present`/`actuation_physically_available` reales,
+`clear_emergency_stop`, `bounded_backend_release` compartido, limpieza en
+`revoke_actuation`, admisión en `actuate()`, nuevos códigos de error, `capabilities`,
+tests), `src/state.rs` (`revoke_all_act_grants` + test), `src/capture/mod.rs`/`x11.rs`
+(`emergency_release`, seam de pruebas `arm_mid_click_gate`/`test_checkpoint`),
+`docs/IPC-v1.md` (`clear_emergency_stop`, `emergencyStopped`, nuevos códigos), este
+documento.
+
+**Sin tocar**: `src/fixture.rs`, `src/wire.rs`, cualquier fichero de `AIVOR_CLI/`,
+cualquier fichero de Runtime 2.2, `THIRD_PARTY_NOTICES.md`. Sin teclado, escritura,
+scroll ni actuación AT-SPI. Ninguna actuación realizada sobre un escritorio real en
+ningún momento de esta entrega — toda la validación ocurrió exclusivamente bajo Xvfb.

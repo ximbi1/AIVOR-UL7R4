@@ -1,0 +1,587 @@
+// Drive 1.1c: the independent emergency-stop subsystem — a physical, XInput2-based kill
+// switch that works regardless of whether AIVOR CLI, the model, or the IPC client are
+// responsive, and that is never reachable or overridable through the IPC socket itself.
+//
+// Two pieces of state here are deliberately lock-free (plain atomics, no `Mutex`), so a
+// hung backend lock or a stuck dispatcher thread can never prevent the monitor from
+// signalling a stop or any worker from noticing one:
+//   - `EmergencyState::packed` — a generation counter plus a stopped bit, packed into one
+//     `u64` and updated via compare-exchange, so a stop and a rearm racing each other
+//     always resolve correctly (see `trigger_stop`/`try_clear`'s own doc comments) — a new
+//     stop always prevails over a concurrently in-flight clear attempt.
+//   - `EmergencyState::monitor_healthy` — starts `false` and is only ever published `true`
+//     once the monitor thread has actually finished its own startup checks; any later
+//     failure flips it back to `false` permanently (no auto-recovery in this entry).
+//
+// The monitor thread itself only ever does two things on a detected gesture or a fatal
+// error: flip the shared state, and hand off cleanup to a short-lived, independent thread
+// (`spawn_emergency_cleanup`) — it never blocks on acquiring the actuator's own lock
+// itself, so a stuck worker can never prevent the NEXT gesture from being observed.
+
+use std::{
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        Event,
+        xinput::{self, ConnectionExt as _},
+        xproto::ConnectionExt as _,
+    },
+    rust_connection::RustConnection,
+};
+
+use crate::{capture::Backend, server};
+
+// Two deliberate, non-deliberate presses of Escape, with a genuine release/no-repeat in
+// between (see `EscapeGestureDetector`'s own doc comment), landing within this window of
+// each other.
+const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(700);
+const ESCAPE_KEYSYM: u32 = 0xff1b;
+
+fn pack(generation: u64, stopped: bool) -> u64 {
+    (generation << 1) | u64::from(stopped)
+}
+
+fn unpack(packed: u64) -> (u64, bool) {
+    (packed >> 1, packed & 1 != 0)
+}
+
+pub struct EmergencyState {
+    packed: AtomicU64,
+    monitor_healthy: AtomicBool,
+    // Drive 1.1c, condition 2: an EXPLICIT count of actuation requests admitted into the
+    // dedup table (see server.rs's `actuate`) but not yet fully resolved — incremented at
+    // admission, decremented via `AdmissionGuard`'s `Drop`. `clear_emergency_stop` refuses
+    // to even attempt confirming the backend is clear while this is nonzero: acquiring the
+    // backend `Mutex` alone never proves a request isn't still between "admitted" and
+    // "has started its worker thread and taken the lock" — a window during which the lock
+    // is simply not held by anyone yet, but the request is very much still pending.
+    admitted: AtomicU64,
+}
+
+impl Default for EmergencyState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmergencyState {
+    pub fn new() -> Self {
+        Self {
+            packed: AtomicU64::new(pack(0, false)),
+            // Fail-closed: nothing may ever report actuation as available until a real
+            // monitor thread has proven itself operational (see `mark_monitor_healthy`).
+            monitor_healthy: AtomicBool::new(false),
+            admitted: AtomicU64::new(0),
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        unpack(self.packed.load(Ordering::Acquire)).1
+    }
+
+    pub fn generation(&self) -> u64 {
+        unpack(self.packed.load(Ordering::Acquire)).0
+    }
+
+    pub fn monitor_healthy(&self) -> bool {
+        self.monitor_healthy.load(Ordering::Acquire)
+    }
+
+    // Called only by the monitor thread itself, only once its startup checks (connect,
+    // XInput2 version negotiation, event selection, keycode discovery) have all actually
+    // succeeded — see this module's own top doc comment. `pub(crate)` (rather than
+    // private) solely so integration tests in server.rs can drive a real, healthy
+    // `EmergencyState` without needing to stand up an actual XInput2 connection for
+    // scenarios that aren't specifically testing the monitor itself.
+    pub(crate) fn mark_monitor_healthy(&self) {
+        self.monitor_healthy.store(true, Ordering::Release);
+    }
+
+    // A new stop ALWAYS wins: a compare-exchange loop that only ever increments the
+    // generation and sets the stopped bit, regardless of what the current value is —
+    // there is no precondition under which this can fail to take effect, including a
+    // `clear_emergency_stop` attempt racing concurrently (its own CAS is keyed to the
+    // OLD generation, so it will simply fail once this one lands — see `try_clear`).
+    pub fn trigger_stop(&self) -> u64 {
+        loop {
+            let current = self.packed.load(Ordering::Acquire);
+            let (generation, _) = unpack(current);
+            let new_generation = generation.wrapping_add(1);
+            let new = pack(new_generation, true);
+            if self
+                .packed
+                .compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return new_generation;
+            }
+        }
+    }
+
+    // Losing the ability to ever detect a FUTURE emergency is itself treated as one: a
+    // fatal monitor failure stops actuation immediately, exactly like a deliberate
+    // gesture, AND permanently disables any future rearm (no auto-restart in this entry —
+    // see `monitor_healthy`'s own doc comment).
+    pub fn mark_monitor_unhealthy_and_stop(&self) -> u64 {
+        self.monitor_healthy.store(false, Ordering::Release);
+        self.trigger_stop()
+    }
+
+    // Attempts to clear a stop observed at exactly `expected_generation`. Fails, changing
+    // nothing, if the generation has since moved — whether because a NEWER stop occurred
+    // (which must always win) or because a concurrent clear already succeeded.
+    pub fn try_clear(&self, expected_generation: u64) -> Result<(), ()> {
+        let expected = pack(expected_generation, true);
+        let new = pack(expected_generation, false);
+        self.packed
+            .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    pub fn admitted_count(&self) -> u64 {
+        self.admitted.load(Ordering::Acquire)
+    }
+
+    // RAII admission marker — see `admitted`'s own doc comment for exactly what window
+    // this must cover.
+    pub fn admit(self: &Arc<Self>) -> AdmissionGuard {
+        self.admitted.fetch_add(1, Ordering::AcqRel);
+        AdmissionGuard {
+            state: Arc::clone(self),
+        }
+    }
+}
+
+pub struct AdmissionGuard {
+    state: Arc<EmergencyState>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        self.state.admitted.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug)]
+enum GestureState {
+    Idle,
+    SeenOnce { at: Instant },
+}
+
+// Pure, directly unit-testable (no X server involved): the double-Escape gesture itself,
+// decoupled from however its two inputs (`physical`, `repeat`) were determined. Condition
+// 7's "seam exclusivo de testing" for the full pipeline lives in the monitor plumbing
+// below; this type alone is what proves the TIMING/DEBOUNCE logic is correct, exhaustively,
+// without Xvfb or even a running thread.
+pub struct EscapeGestureDetector {
+    state: GestureState,
+    window: Duration,
+}
+
+impl EscapeGestureDetector {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            state: GestureState::Idle,
+            window,
+        }
+    }
+
+    // `physical` must already reflect this event's device classification (see
+    // `classify_physical`) — a synthetic (XTEST-sourced) press is invisible here: it
+    // neither starts nor resets a pending sequence, exactly like a key-repeat press.
+    // `repeat` must reflect the X server's own authoritative autorepeat flag (see
+    // `KeyEventFlags::KEY_REPEAT`) — holding Escape down produces a stream of presses,
+    // and relying on the server's own signal is simpler and more precise than
+    // re-deriving "was this a hold" from release-tracking of our own.
+    pub fn observe(&mut self, repeat: bool, physical: bool, now: Instant) -> bool {
+        if !physical || repeat {
+            return false;
+        }
+        match self.state {
+            GestureState::Idle => {
+                self.state = GestureState::SeenOnce { at: now };
+                false
+            }
+            GestureState::SeenOnce { at } => {
+                if now.saturating_duration_since(at) > self.window {
+                    // The first press has expired — this one starts a fresh sequence,
+                    // rather than being silently dropped (which would require a THIRD
+                    // press to ever trigger after any single timeout).
+                    self.state = GestureState::SeenOnce { at: now };
+                    false
+                } else {
+                    self.state = GestureState::Idle;
+                    true
+                }
+            }
+        }
+    }
+}
+
+// X.Org's XTEST extension registers two fixed virtual devices (conventionally named with
+// an "XTEST" substring, e.g. "Virtual core XTEST keyboard") specifically so clients can
+// filter them out of XInput2 raw-event streams — the same technique referenced in this
+// project's own Freefall audit (see THIRD_PARTY_NOTICES.md) for an equivalent kill-switch.
+fn is_xtest_device_name(name: &[u8]) -> bool {
+    name.windows(5).any(|window| window == b"XTEST")
+}
+
+// Review condition 6: classified FRESH per candidate event (never from a cached,
+// startup-time snapshot) — so neither a recycled device id after a hotplug/removal nor a
+// device that only appears later in the session can ever be silently misclassified.
+// Fail-open: any inability to verify (query error, vanished device) is treated as
+// physical — a spurious extra stop is always the safe direction to err in; silently
+// swallowing a genuine emergency because of a transient query failure is not.
+fn classify_physical<C: Connection>(conn: &C, source: xinput::DeviceId) -> bool {
+    let Ok(cookie) = conn.xinput_xi_query_device(source) else {
+        return true;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return true;
+    };
+    !reply
+        .infos
+        .iter()
+        .any(|info| is_xtest_device_name(&info.name))
+}
+
+fn escape_keycode<C: Connection>(conn: &C) -> Option<u8> {
+    let setup = conn.setup();
+    let min = setup.min_keycode;
+    let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+    let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
+    let per = usize::from(reply.keysyms_per_keycode);
+    if per == 0 {
+        return None;
+    }
+    reply
+        .keysyms
+        .chunks(per)
+        .position(|row| row.contains(&ESCAPE_KEYSYM))
+        .map(|offset| min + offset as u8)
+}
+
+// Drive 1.1c: spawns the independent monitor thread. Returns as soon as the thread is
+// launched — startup verification (XInput2 availability, event selection, keycode
+// discovery) happens INSIDE the thread, asynchronously; `state.monitor_healthy()` only
+// becomes `true` once all of it has actually succeeded. A failure at any point, at
+// startup or later, is handled identically: `state.mark_monitor_unhealthy_and_stop()`,
+// then the thread exits — there is no automatic restart in this entry (see this module's
+// top doc comment).
+pub fn spawn_monitor(
+    display: String,
+    state: Arc<EmergencyState>,
+    backend: Arc<Mutex<Backend>>,
+) -> io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("vision-emergency".into())
+        .spawn(move || {
+            if run_monitor(&display, &state, &backend).is_err() {
+                state.mark_monitor_unhealthy_and_stop();
+                // A dead monitor is itself an emergency — attempt the same proactive,
+                // bounded cleanup a deliberate gesture would, since whatever was retained
+                // at the moment of failure would otherwise sit untouched until an
+                // operator happens to call `clear_emergency_stop` (which, for a dead
+                // monitor, can never succeed — see `monitor_healthy`'s own doc comment).
+                spawn_emergency_cleanup(backend);
+            }
+        })
+}
+
+fn run_monitor(
+    display: &str,
+    state: &Arc<EmergencyState>,
+    backend: &Arc<Mutex<Backend>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (conn, screen) = RustConnection::connect(Some(display))?;
+    conn.xinput_xi_query_version(2, 2)?.reply()?;
+    let root = conn.setup().roots[screen].root;
+    conn.xinput_xi_select_events(
+        root,
+        &[xinput::EventMask {
+            // 0 = XIAllDevices: raw events are only ever delivered via this pseudo-device
+            // selection, never per a specific device, per the XInput2 protocol.
+            deviceid: 0,
+            mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
+        }],
+    )?
+    .check()?;
+    let escape_keycode = escape_keycode(&conn).ok_or("no Escape keycode in current keymap")?;
+
+    // Everything above must succeed before actuation can ever be considered available.
+    state.mark_monitor_healthy();
+
+    let mut detector = EscapeGestureDetector::new(DOUBLE_ESCAPE_WINDOW);
+    loop {
+        let event = conn.wait_for_event()?;
+        let Event::XinputRawKeyPress(raw) = event else {
+            continue;
+        };
+        if raw.detail != u32::from(escape_keycode) {
+            continue;
+        }
+        let repeat = u32::from(raw.flags) & u32::from(xinput::KeyEventFlags::KEY_REPEAT) != 0;
+        let physical = classify_physical(&conn, raw.sourceid);
+        if detector.observe(repeat, physical, Instant::now()) {
+            state.trigger_stop();
+            // Review condition 3: handed off immediately, never awaited — the monitor's
+            // own loop resumes observing on the very next iteration regardless of how
+            // long cleanup takes or whether it succeeds.
+            spawn_emergency_cleanup(Arc::clone(backend));
+        }
+    }
+}
+
+// Drive 1.1c, review condition 3: cleanup delegated to its own short-lived thread, never
+// performed inline by the monitor (see `run_monitor`'s own call site and this module's
+// top doc comment). Best-effort and bounded — a later `clear_emergency_stop` attempt is
+// the authoritative, confirmed check; this is purely a proactive head start so a
+// retained button doesn't sit untouched until an operator happens to call it.
+pub fn spawn_emergency_cleanup(backend: Arc<Mutex<Backend>>) {
+    let _ = thread::Builder::new()
+        .name("vision-emergency-cleanup".into())
+        .spawn(move || {
+            server::bounded_backend_release(&backend, crate::wire::IO_TIMEOUT, |b| {
+                b.emergency_release()
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // No X server, no thread, nothing time-dependent beyond plain `Instant` arithmetic —
+    // exhaustively exercises the gesture/debounce logic condition 7 asked to be provable
+    // without Xvfb.
+    mod gesture_detector {
+        use super::*;
+
+        #[test]
+        fn two_real_presses_within_the_window_trigger() {
+            let mut detector = EscapeGestureDetector::new(Duration::from_millis(700));
+            let t0 = Instant::now();
+            assert!(!detector.observe(false, true, t0));
+            assert!(detector.observe(false, true, t0 + Duration::from_millis(200)));
+        }
+
+        #[test]
+        fn a_single_press_never_triggers_alone() {
+            let mut detector = EscapeGestureDetector::new(Duration::from_millis(700));
+            assert!(!detector.observe(false, true, Instant::now()));
+        }
+
+        #[test]
+        fn two_presses_outside_the_window_do_not_trigger_but_the_second_restarts_the_count() {
+            let mut detector = EscapeGestureDetector::new(Duration::from_millis(700));
+            let t0 = Instant::now();
+            assert!(!detector.observe(false, true, t0));
+            // Past the window: must NOT trigger...
+            assert!(!detector.observe(false, true, t0 + Duration::from_millis(900)));
+            // ...but that second press must itself have started a fresh countdown, not
+            // been silently dropped — a third press shortly after DOES trigger.
+            assert!(detector.observe(
+                false,
+                true,
+                t0 + Duration::from_millis(900) + Duration::from_millis(100)
+            ));
+        }
+
+        #[test]
+        fn autorepeat_presses_are_invisible_and_never_substitute_for_a_second_deliberate_press() {
+            let mut detector = EscapeGestureDetector::new(Duration::from_millis(700));
+            let t0 = Instant::now();
+            assert!(!detector.observe(false, true, t0));
+            // A burst of autorepeat must neither trigger nor reset the pending sequence.
+            for i in 1..10 {
+                assert!(!detector.observe(true, true, t0 + Duration::from_millis(10 * i)));
+            }
+            // The original press is still live — a genuine second press still triggers.
+            assert!(detector.observe(false, true, t0 + Duration::from_millis(300)));
+        }
+
+        #[test]
+        fn synthetic_presses_are_invisible_and_never_substitute_for_a_second_deliberate_press() {
+            let mut detector = EscapeGestureDetector::new(Duration::from_millis(700));
+            let t0 = Instant::now();
+            assert!(!detector.observe(false, true, t0));
+            // A synthetic (XTEST-sourced) press must neither trigger nor reset.
+            assert!(!detector.observe(false, false, t0 + Duration::from_millis(50)));
+            assert!(detector.observe(false, true, t0 + Duration::from_millis(300)));
+        }
+
+        #[test]
+        fn a_lone_synthetic_press_never_starts_a_sequence() {
+            let mut detector = EscapeGestureDetector::new(Duration::from_millis(700));
+            let t0 = Instant::now();
+            assert!(!detector.observe(false, false, t0));
+            // Immediately following with a REAL press must start fresh (count as the
+            // FIRST of a new pair), not be treated as the second of a pair that was
+            // never real to begin with.
+            assert!(!detector.observe(false, true, t0 + Duration::from_millis(10)));
+        }
+    }
+
+    mod emergency_state {
+        use super::*;
+
+        #[test]
+        fn starts_unhealthy_and_unstopped() {
+            let state = EmergencyState::new();
+            assert!(!state.monitor_healthy());
+            assert!(!state.is_stopped());
+            assert_eq!(state.generation(), 0);
+        }
+
+        #[test]
+        fn trigger_stop_always_bumps_generation_and_sets_stopped() {
+            let state = EmergencyState::new();
+            let g1 = state.trigger_stop();
+            assert!(state.is_stopped());
+            assert_eq!(state.generation(), g1);
+            let g2 = state.trigger_stop();
+            assert!(g2 > g1, "a second stop must still advance the generation");
+            assert!(state.is_stopped());
+        }
+
+        #[test]
+        fn try_clear_succeeds_only_against_the_exact_observed_generation() {
+            let state = EmergencyState::new();
+            let generation = state.trigger_stop();
+            assert!(state.try_clear(generation + 1).is_err());
+            assert!(state.is_stopped(), "a mismatched clear must change nothing");
+            assert!(state.try_clear(generation).is_ok());
+            assert!(!state.is_stopped());
+        }
+
+        // Review condition 1: a stop that occurs WHILE a clear attempt is in flight
+        // (i.e. after the clear already captured its target generation, but before it
+        // performs the CAS) must always win — the stale clear's CAS must fail, never
+        // silently re-stop-then-clear the NEWER stop.
+        #[test]
+        fn a_new_stop_racing_a_stale_clear_always_wins() {
+            let state = EmergencyState::new();
+            let generation = state.trigger_stop();
+            // A second, independent stop arrives before the clear's own CAS runs.
+            state.trigger_stop();
+            assert!(state.try_clear(generation).is_err());
+            assert!(
+                state.is_stopped(),
+                "the newer stop must still be in effect after the stale clear fails"
+            );
+        }
+
+        #[test]
+        fn mark_monitor_unhealthy_and_stop_is_permanent_and_also_stops() {
+            let state = EmergencyState::new();
+            state.mark_monitor_healthy();
+            assert!(state.monitor_healthy());
+            state.mark_monitor_unhealthy_and_stop();
+            assert!(!state.monitor_healthy());
+            assert!(state.is_stopped());
+        }
+
+        #[test]
+        fn admission_guard_tracks_concurrent_in_flight_count_via_raii() {
+            let state = Arc::new(EmergencyState::new());
+            assert_eq!(state.admitted_count(), 0);
+            let first = state.admit();
+            assert_eq!(state.admitted_count(), 1);
+            let second = state.admit();
+            assert_eq!(state.admitted_count(), 2);
+            drop(first);
+            assert_eq!(state.admitted_count(), 1);
+            drop(second);
+            assert_eq!(state.admitted_count(), 0);
+        }
+    }
+}
+
+// Real-Xvfb regression for the monitor's own device-classification pipeline — the one
+// part of this module that genuinely needs a live X server to exercise honestly. Mirrors
+// the Xvfb convention already used by capture/x11.rs and server.rs (only runs under
+// AIVOR_TEST_XVFB=1, skips cleanly otherwise — see docs/VISION-3.md).
+//
+// Review condition 7 / this project's own standing honesty requirement: Xvfb gives no
+// way to generate a key event that is NOT, at the XInput2 device level, sourced from one
+// of the XTEST virtual devices — every synthetic injection available in this environment
+// goes through `xtest_fake_input`. This test can therefore only prove the "negative" half
+// of the guarantee end-to-end (a double-Escape delivered via XTEST is correctly ignored,
+// using the REAL device enumeration and REAL classification logic against a real X
+// server) — it does NOT and cannot prove that genuinely physical input would trigger the
+// stop; that half is covered, as honestly as it can be without real hardware, by the pure
+// `gesture_detector` tests above (which prove the gesture/debounce logic itself is
+// correct) plus the integration test in server.rs that drives a real stop via the
+// test-only `trigger_stop()` seam.
+#[cfg(test)]
+mod xvfb_tests {
+    use super::*;
+
+    fn xvfb_ready() -> Option<String> {
+        if std::env::var("AIVOR_TEST_XVFB").ok().as_deref() != Some("1") {
+            return None;
+        }
+        std::env::var("DISPLAY").ok().filter(|d| d.starts_with(':'))
+    }
+
+    #[test]
+    fn the_real_monitor_ignores_a_double_escape_delivered_via_xtest() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!(
+                "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see docs/VISION-3.md)"
+            );
+            return;
+        };
+        let state = Arc::new(EmergencyState::new());
+        let backend = Arc::new(Mutex::new(Backend::Fixture));
+        let _handle = spawn_monitor(display.clone(), Arc::clone(&state), backend)
+            .expect("must spawn the monitor thread");
+
+        let healthy_deadline = Instant::now() + Duration::from_secs(5);
+        while !state.monitor_healthy() && Instant::now() < healthy_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            state.monitor_healthy(),
+            "the monitor must become healthy against a real Xvfb display"
+        );
+
+        // A separate connection, standing in for "some other XTEST client" — exactly the
+        // same mechanism act_click itself uses, and exactly what the monitor must ignore.
+        let (conn, screen) = RustConnection::connect(Some(&display)).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let escape_keycode =
+            escape_keycode(&conn).expect("Escape must be present in a real X keymap");
+        let tap = |kind| {
+            conn.xtest_fake_input(kind, escape_keycode, 0, root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        use x11rb::protocol::{
+            xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT},
+            xtest::ConnectionExt as _,
+        };
+        tap(KEY_PRESS_EVENT);
+        tap(KEY_RELEASE_EVENT);
+        thread::sleep(Duration::from_millis(100));
+        tap(KEY_PRESS_EVENT);
+        tap(KEY_RELEASE_EVENT);
+
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !state.is_stopped(),
+            "a double-Escape delivered via XTEST must never trigger the physical kill switch"
+        );
+    }
+}
