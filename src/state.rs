@@ -27,6 +27,14 @@ struct Frame {
 struct Session {
     role: Role,
     grant: Option<Ticket>,
+    // Drive 1.1a: a second, fully independent grant. Capture and actuation are separate
+    // permissions from the wire down to this struct — authorizing or revoking one must
+    // never read or write the other's field, and each has its own generation counter
+    // below so a capture revoke/reauthorize can never bump an actuation ticket or vice
+    // versa. There is no physical actuation backend yet (see server.rs's
+    // `actuation_enabled`/ACTUATION_DISABLED) — this field exists purely as the
+    // permission plumbing Drive 1.1b+ will read from.
+    act_grant: Option<Ticket>,
     frames: HashMap<String, Frame>,
 }
 
@@ -34,6 +42,7 @@ struct Session {
 pub struct State {
     sessions: HashMap<String, Session>,
     grant_serial: Ticket,
+    act_grant_serial: Ticket,
 }
 
 pub fn opaque_id() -> io::Result<String> {
@@ -52,6 +61,7 @@ impl State {
                     Session {
                         role,
                         grant: None,
+                        act_grant: None,
                         frames: HashMap::new(),
                     },
                 );
@@ -89,6 +99,37 @@ impl State {
 
     pub fn ticket(&self, id: &str) -> Option<Ticket> {
         self.sessions.get(id)?.grant
+    }
+
+    // Drive 1.1a: the actuation-plane twin of set_grant/ticket above, deliberately
+    // duplicated rather than parameterized over a grant field — a shared helper would
+    // tempt a future change to thread one generation counter through both, which is
+    // exactly the coupling this permission model must never have. Unlike set_grant,
+    // revoking an actuation grant never touches `frames` — frames are a capture-only
+    // resource; there is nothing actuation-owned to release here yet in 1.1a (Drive
+    // 1.1b+ will track held keys/buttons separately, per session, not here).
+    pub fn set_act_grant(&mut self, id: &str, authorized: bool) -> bool {
+        let Some(session) = self
+            .sessions
+            .get_mut(id)
+            .filter(|s| s.role == Role::Observer)
+        else {
+            return false;
+        };
+        if authorized && session.act_grant.is_none() {
+            let Some(serial) = self.act_grant_serial.checked_add(1) else {
+                return false;
+            };
+            self.act_grant_serial = serial;
+            session.act_grant = Some(serial);
+        } else if !authorized {
+            session.act_grant = None;
+        }
+        true
+    }
+
+    pub fn act_ticket(&self, id: &str) -> Option<Ticket> {
+        self.sessions.get(id)?.act_grant
     }
 
     pub fn expire(&mut self, now: Instant) {
@@ -218,5 +259,80 @@ mod tests {
         state.close(&id);
         assert_eq!(state.ticket(&id), None);
         assert_eq!(Arc::strong_count(&pixels), 1);
+    }
+
+    #[test]
+    fn capture_and_actuation_grants_are_fully_independent() {
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+
+        // Authorizing capture must never authorize actuation.
+        assert!(state.set_grant(&id, true));
+        assert!(state.ticket(&id).is_some());
+        assert_eq!(state.act_ticket(&id), None);
+
+        // Authorizing actuation on top must never touch the (already-granted) capture
+        // ticket. The two tickets are drawn from separate generation counters
+        // (grant_serial vs act_grant_serial), so their raw numeric values may coincide
+        // (both start from the same origin) without that implying any shared state —
+        // the behavioral assertions below (revoking one never affects the other) are
+        // what actually proves independence, not the numeric values themselves.
+        assert!(state.set_act_grant(&id, true));
+        let capture_ticket = state.ticket(&id).unwrap();
+        let act_ticket = state.act_ticket(&id).unwrap();
+
+        // Revoking capture must never revoke actuation.
+        state.set_grant(&id, false);
+        assert_eq!(state.ticket(&id), None);
+        assert_eq!(
+            state.act_ticket(&id),
+            Some(act_ticket),
+            "revoking capture must never affect the actuation grant"
+        );
+
+        // Reauthorizing capture mints a new capture ticket, again without touching
+        // actuation's.
+        state.set_grant(&id, true);
+        let new_capture_ticket = state.ticket(&id).unwrap();
+        assert_ne!(capture_ticket, new_capture_ticket);
+        assert_eq!(state.act_ticket(&id), Some(act_ticket));
+
+        // And the reverse direction: revoking actuation must never revoke capture.
+        state.set_act_grant(&id, false);
+        assert_eq!(state.act_ticket(&id), None);
+        assert_eq!(state.ticket(&id), Some(new_capture_ticket));
+    }
+
+    #[test]
+    fn set_act_grant_is_idempotent_and_scoped_to_observer_sessions() {
+        let mut state = State::default();
+        let observer = state.open(Role::Observer).unwrap();
+        let control = state.open(Role::Control).unwrap();
+
+        // Repeated authorization without an intervening revoke keeps the same ticket
+        // (idempotent), matching set_grant's existing contract for capture.
+        assert!(state.set_act_grant(&observer, true));
+        let first = state.act_ticket(&observer).unwrap();
+        assert!(state.set_act_grant(&observer, true));
+        assert_eq!(state.act_ticket(&observer), Some(first));
+
+        // A control-role session can never itself hold an actuation grant — it only
+        // ever administers other sessions' grants (mirrors capture's existing rule).
+        assert!(!state.set_act_grant(&control, true));
+        assert_eq!(state.act_ticket(&control), None);
+
+        // An unknown session id is rejected rather than silently creating state.
+        assert!(!state.set_act_grant("not-a-real-session-id", true));
+    }
+
+    #[test]
+    fn close_drops_the_actuation_grant_along_with_the_capture_grant() {
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+        assert!(state.set_grant(&id, true));
+        assert!(state.set_act_grant(&id, true));
+        state.close(&id);
+        assert_eq!(state.ticket(&id), None);
+        assert_eq!(state.act_ticket(&id), None);
     }
 }

@@ -29,6 +29,21 @@ Sólo la sesión de control puede autorizar o revocar una sesión observadora ex
 
 Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras la sesión exista. El alcance lo fija el proceso. Se mantiene el backend `fixture` y Vision 3 añade `x11` para una única ventana vinculada por el launcher. El permiso dura hasta revocación, cierre o timeout de la sesión observadora. Cerrar la conexión de control deja vigentes los permisos ya concedidos. Una reconexión del observador crea una sesión nueva sin permiso. Revocar elimina los frames, invalida el permiso en vuelo y descarta los resultados de la generación anterior incluso si se concede uno nuevo. El proceso de servicio reiniciado comienza sin sesiones ni frames.
 
+## Plano de actuación (Drive 1.1a) — permiso independiente, sin capacidad operativa todavía
+
+Drive 1.1a añade un **segundo permiso, completamente independiente** del de captura, sobre la misma sesión observadora. Autorizar o revocar uno nunca lee ni escribe el estado del otro — tienen generaciones de ticket separadas en el servicio.
+
+```json
+{"version":1,"id":"c3","control":"authorize_actuation","params":{"sessionId":"081c9b8cf957c4513cd6387760def4fc"}}
+{"version":1,"id":"c4","control":"revoke_actuation","params":{"sessionId":"081c9b8cf957c4513cd6387760def4fc"}}
+```
+
+Ambas responden con `actuationAuthorized` en `result`, con la misma idempotencia y alcance por `sessionId` que `authorize`/`revoke`. `revoke_actuation` funciona siempre, en cualquier circunstancia — revocar nunca puede fallar por una razón distinta de que la sesión ya no exista.
+
+**`authorize_actuation` depende además de un interruptor de arranque del propio proceso** (`--enable-actuation`, ausente por defecto — ver `README.md`/`DRIVE-1-1.md`). Sin él, `authorize_actuation` devuelve siempre el error `ACTUATION_DISABLED`, para cualquier sesión, en cualquier momento — un cliente no debe reintentarlo esperando que eventualmente tenga éxito. `revoke_actuation` no depende de este interruptor.
+
+**Distinción normativa, válida mientras no exista ningún backend físico de actuación (Drive 1.1a únicamente):** `actuationAuthorized: true` en `capabilities` (ver más abajo) significa exclusivamente que **esta sesión tiene el permiso concedido** — nunca que exista una capacidad operativa capaz de ejecutar esa autorización. La única señal de capacidad operativa es `actuationSupported`, que permanece `false` en todo momento en Drive 1.1a (no existe ningún backend de actuación física en esta entrega). Un cliente nunca debe interpretar `actuationAuthorized: true` como "puedo enviar una acción física" — debe comprobar siempre `actuationSupported` también. Esta distinción se mantiene en todas las fases futuras: la autorización concedida y la capacidad operativa disponible son, y seguirán siendo, dos preguntas distintas.
+
 ## Operaciones de observación
 
 ```json
@@ -38,7 +53,7 @@ Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras
 | Operación | Parámetros | Respuesta en `result` |
 |---|---|---|
 | `health` | `{}` | `available`, `serviceVersion`. |
-| `capabilities` | `{}` | `available`, `backend`, `captureSupported`, `captureAuthorized`, `actuationSupported`, `actuationAuthorized`. Las dos últimas son siempre falsas. |
+| `capabilities` | `{}` | `available`, `backend`, `captureSupported`, `captureAuthorized`, `actuationSupported`, `actuationAuthorized`. `actuationAuthorized` refleja el permiso real de esta sesión (ver sección de actuación arriba); `actuationSupported` es siempre falso en Drive 1.1a — ningún backend físico de actuación existe todavía en esta entrega. |
 | `observe` | `{}` | `frameId` opaco, `expiresInMs`, `mime`, `byteLength`, `width`, `height`. Después del JSON, los bytes JPEG. Requiere permiso de esa sesión. |
 | `inspect` | `{"frameId":"…","region":[x,y,width,height]}` | `expiresInMs`, `mime`, `byteLength`, `width`, `height`, seguidos de un JPEG del recorte. Usa coordenadas enteras en píxeles desde la esquina superior izquierda del frame original. La región debe tener área positiva y caber completa. No se crea otro handle ni se renueva el TTL. |
 | `release_frame` | `{"frameId":"…"}` | `{}`. Libera la referencia si pertenece a la conexión. Un ID válido ajeno, vencido, inexistente o ya liberado recibe la misma respuesta sin efecto sobre otras sesiones. |
@@ -73,5 +88,6 @@ En `observe` con backend `x11`, el campo opcional `perception` contiene `windowR
 | `BUSY` | Admisión o adquisición ocupada. |
 | `TIMEOUT` | Se agotó el plazo de adquisición antes de publicar. |
 | `INTERNAL` | Fallo interno sin divulgar información del proceso. |
+| `ACTUATION_DISABLED` (Drive 1.1a) | El proceso arrancó sin `--enable-actuation`. No es reintentable — ninguna repetición de `authorize_actuation` tendrá éxito contra este proceso. |
 
 El servicio no registra mensajes, tokens, handles ni imágenes. Los errores estructurados usan textos fijos. El socket y su secreto delimitan participantes locales previstos, sin ofrecer aislamiento frente a un proceso del mismo UID capaz de inspeccionar o controlar al launcher.
