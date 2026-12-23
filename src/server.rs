@@ -38,18 +38,28 @@ struct Service {
     backend_name: &'static str,
     connections: AtomicUsize,
     observers: AtomicUsize,
+    // Drive 1.1a: the off-by-default boot switch (see main.rs's --enable-actuation).
+    // Checked ONLY by authorize_actuation — every other actuation-plane read (the
+    // capabilities.actuationAuthorized field, revoke_actuation) is unconditional, because
+    // revoking must always be safe and capabilities must always truthfully reflect
+    // whatever this session's own ticket state already is. There is no physical actuation
+    // backend yet in this entry, so actuationSupported in capabilities() stays `false`
+    // regardless of this flag — this flag only gates whether a grant can be ISSUED, not
+    // whether one would do anything if issued.
+    actuation_enabled: bool,
     #[cfg(test)]
     capture_gate: Mutex<Option<CaptureGate>>,
 }
 
 impl Service {
-    fn new(backend: Backend) -> Self {
+    fn new(backend: Backend, actuation_enabled: bool) -> Self {
         Self {
             state: Arc::default(),
             backend_name: backend.name(),
             backend: Arc::new(Mutex::new(backend)),
             connections: AtomicUsize::new(0),
             observers: AtomicUsize::new(0),
+            actuation_enabled,
             #[cfg(test)]
             capture_gate: Mutex::new(None),
         }
@@ -96,9 +106,14 @@ impl Drop for SocketPath {
     }
 }
 
-pub fn serve(path: &Path, secret: [u8; 64], backend: Backend) -> io::Result<()> {
+pub fn serve(
+    path: &Path,
+    secret: [u8; 64],
+    backend: Backend,
+    actuation_enabled: bool,
+) -> io::Result<()> {
     let (listener, _socket_path) = listen(path)?;
-    let service = Arc::new(Service::new(backend));
+    let service = Arc::new(Service::new(backend, actuation_enabled));
     let secret = Arc::new(secret);
     loop {
         service.state.lock().unwrap().expire(Instant::now());
@@ -306,6 +321,13 @@ fn failure(id: &Value, session_id: Option<&str>, code: &str) -> Value {
             true,
         ),
         "CAPTURE_NOT_AUTHORIZED" => ("Capture requires an active grant on this session.", false),
+        // Drive 1.1a: never retryable — the service was started without
+        // --enable-actuation, so no amount of retrying authorize_actuation will ever
+        // succeed against this process. A client must not loop on this error.
+        "ACTUATION_DISABLED" => (
+            "Actuation is disabled on this service instance (started without --enable-actuation).",
+            false,
+        ),
         "SESSION_UNAVAILABLE" => ("Observer session unavailable.", false),
         "FRAME_UNAVAILABLE" => ("Frame unavailable in this session.", false),
         "LIMIT_EXCEEDED" => ("Resource quota reached.", false),
@@ -363,14 +385,25 @@ fn run_session(
                 )?;
             }
             Some("capabilities") if object(params, &[]) => {
-                let authorized = service.state.lock().unwrap().ticket(sid).is_some();
+                let (authorized, act_authorized) = {
+                    let state = service.state.lock().unwrap();
+                    (state.ticket(sid).is_some(), state.act_ticket(sid).is_some())
+                };
                 reply(
                     socket,
                     &id,
                     sid,
+                    // Drive 1.1a: actuationAuthorized now truthfully reflects this
+                    // session's own actuation ticket (independent of captureAuthorized —
+                    // see state.rs's capture_and_actuation_grants_are_fully_independent).
+                    // actuationSupported stays `false` unconditionally: a grant existing
+                    // is an authorization, not a guarantee that any backend could act on
+                    // it — there is no physical actuation backend in this entry at all
+                    // (see Service::actuation_enabled's doc comment). A client must never
+                    // read actuationAuthorized: true as "actuation is available."
                     Ok(json!({ "available": true, "backend": service.backend_name,
                     "captureSupported": true, "captureAuthorized": authorized,
-                    "actuationSupported": false, "actuationAuthorized": false })),
+                    "actuationSupported": false, "actuationAuthorized": act_authorized })),
                 )?;
             }
             Some("observe") if object(params, &[]) => match observe(service, sid, socket) {
@@ -405,19 +438,47 @@ fn control(
     if role != Role::Control {
         return Err("UNAUTHORIZED");
     }
-    let authorized = match operation {
-        Some("authorize") => true,
-        Some("revoke") => false,
-        _ => return Err("BAD_REQUEST"),
-    };
     let id = params["sessionId"]
         .as_str()
         .filter(|id| object(params, &["sessionId"]) && valid_opaque(id))
         .ok_or("BAD_REQUEST")?;
-    if !service.state.lock().unwrap().set_grant(id, authorized) {
-        return Err("SESSION_UNAVAILABLE");
+    match operation {
+        Some("authorize") => {
+            if !service.state.lock().unwrap().set_grant(id, true) {
+                return Err("SESSION_UNAVAILABLE");
+            }
+            Ok(json!({ "captureAuthorized": true }))
+        }
+        Some("revoke") => {
+            if !service.state.lock().unwrap().set_grant(id, false) {
+                return Err("SESSION_UNAVAILABLE");
+            }
+            Ok(json!({ "captureAuthorized": false }))
+        }
+        // Drive 1.1a: a fully independent control op, never touching `grant` (capture).
+        // Gated by the off-by-default boot flag — with it absent, this unconditionally
+        // refuses rather than ever minting a real actuation ticket, regardless of how
+        // many times it's called or what session it targets.
+        Some("authorize_actuation") => {
+            if !service.actuation_enabled {
+                return Err("ACTUATION_DISABLED");
+            }
+            if !service.state.lock().unwrap().set_act_grant(id, true) {
+                return Err("SESSION_UNAVAILABLE");
+            }
+            Ok(json!({ "actuationAuthorized": true }))
+        }
+        // Revoking is always permitted, independent of actuation_enabled — a grant that
+        // somehow exists (or a no-op revoke of one that doesn't) must never be blocked
+        // from being cleared.
+        Some("revoke_actuation") => {
+            if !service.state.lock().unwrap().set_act_grant(id, false) {
+                return Err("SESSION_UNAVAILABLE");
+            }
+            Ok(json!({ "actuationAuthorized": false }))
+        }
+        _ => Err("BAD_REQUEST"),
     }
-    Ok(json!({ "captureAuthorized": authorized }))
 }
 
 fn reply(
@@ -649,7 +710,7 @@ mod tests {
 
     #[test]
     fn revocation_during_observe_rejects_even_when_granted_again_before_capture_returns() {
-        let service = Service::new(Backend::Fixture);
+        let service = Service::new(Backend::Fixture, false);
         let (entered_tx, entered_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         *service.capture_gate.lock().unwrap() = Some((entered_tx, resume_rx));
@@ -692,6 +753,279 @@ mod tests {
             drop(observer);
             drop(operator);
             client.join().unwrap();
+            control.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn actuation_grant_is_independent_of_capture_grant_over_the_wire() {
+        let service = Service::new(Backend::Fixture, true);
+        let (mut observer, observer_peer) = UnixStream::pair().unwrap();
+        let (mut operator, operator_peer) = UnixStream::pair().unwrap();
+        let secret = [b'a'; 64];
+        thread::scope(|scope| {
+            let client = scope.spawn(|| session(observer_peer, &service, &secret).unwrap());
+            let control = scope.spawn(|| session(operator_peer, &service, &secret).unwrap());
+            let hello = exchange(
+                &mut observer,
+                json!({"version":1,"id":"hello","hello":{"role":"observer"}}),
+            );
+            let sid = hello["sessionId"].as_str().unwrap();
+            assert_eq!(
+                exchange(
+                    &mut operator,
+                    json!({"version":1,"id":"hello","hello":{"role":"control","token":"a".repeat(64)}})
+                )["ok"],
+                true
+            );
+            let control_op = |action: &str| json!({"version":1,"id":"control","control":action,"params":{"sessionId":sid}});
+            let capabilities = || json!({"version":1,"id":"caps","op":"capabilities","params":{}});
+
+            // Neither grant exists yet.
+            let caps = exchange(&mut observer, capabilities())["result"].clone();
+            assert_eq!(caps["captureAuthorized"], false);
+            assert_eq!(caps["actuationAuthorized"], false);
+            assert_eq!(
+                caps["actuationSupported"], false,
+                "no physical actuation backend exists in Drive 1.1a — this must never read true"
+            );
+
+            // Authorizing CAPTURE must never authorize actuation.
+            assert_eq!(
+                exchange(&mut operator, control_op("authorize"))["result"]["captureAuthorized"],
+                true
+            );
+            let caps = exchange(&mut observer, capabilities())["result"].clone();
+            assert_eq!(caps["captureAuthorized"], true);
+            assert_eq!(caps["actuationAuthorized"], false);
+
+            // Authorizing ACTUATION must never revoke or otherwise affect capture.
+            assert_eq!(
+                exchange(&mut operator, control_op("authorize_actuation"))["result"]["actuationAuthorized"],
+                true
+            );
+            let caps = exchange(&mut observer, capabilities())["result"].clone();
+            assert_eq!(caps["captureAuthorized"], true);
+            assert_eq!(caps["actuationAuthorized"], true);
+            assert_eq!(caps["actuationSupported"], false);
+
+            // Revoking CAPTURE must never revoke actuation.
+            assert_eq!(
+                exchange(&mut operator, control_op("revoke"))["result"]["captureAuthorized"],
+                false
+            );
+            let caps = exchange(&mut observer, capabilities())["result"].clone();
+            assert_eq!(caps["captureAuthorized"], false);
+            assert_eq!(
+                caps["actuationAuthorized"], true,
+                "revoking capture must never touch the actuation grant"
+            );
+
+            // And finally, revoking ACTUATION must never revoke (an already-revoked)
+            // capture, and leaves actuation itself cleanly revoked.
+            assert_eq!(
+                exchange(&mut operator, control_op("revoke_actuation"))["result"]["actuationAuthorized"],
+                false
+            );
+            let caps = exchange(&mut observer, capabilities())["result"].clone();
+            assert_eq!(caps["captureAuthorized"], false);
+            assert_eq!(caps["actuationAuthorized"], false);
+
+            // Review fix: a revoke must never leave the actuation plane permanently
+            // stuck off — reauthorizing after the revoke above must succeed again over
+            // the real wire, landing on a fresh (internally new-generation — see
+            // state::tests::revoking_and_reauthorizing_actuation_mints_a_new_ticket_...)
+            // grant, not fail as if the session were somehow poisoned by its own history.
+            assert_eq!(
+                exchange(&mut operator, control_op("authorize_actuation"))["result"]["actuationAuthorized"],
+                true
+            );
+            let caps = exchange(&mut observer, capabilities())["result"].clone();
+            assert_eq!(caps["actuationAuthorized"], true);
+            assert_eq!(
+                caps["captureAuthorized"], false,
+                "re-authorizing actuation must still never touch capture, which stayed revoked above"
+            );
+
+            drop(observer);
+            drop(operator);
+            client.join().unwrap();
+            control.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn authorize_actuation_is_unconditionally_refused_without_the_boot_flag() {
+        // actuation_enabled: false — the off-by-default state every real deployment has
+        // today. No sequence of calls may ever produce a real actuation grant.
+        let service = Service::new(Backend::Fixture, false);
+        let (mut observer, observer_peer) = UnixStream::pair().unwrap();
+        let (mut operator, operator_peer) = UnixStream::pair().unwrap();
+        let secret = [b'a'; 64];
+        thread::scope(|scope| {
+            let client = scope.spawn(|| session(observer_peer, &service, &secret).unwrap());
+            let control = scope.spawn(|| session(operator_peer, &service, &secret).unwrap());
+            let hello = exchange(
+                &mut observer,
+                json!({"version":1,"id":"hello","hello":{"role":"observer"}}),
+            );
+            let sid = hello["sessionId"].as_str().unwrap();
+            assert_eq!(
+                exchange(
+                    &mut operator,
+                    json!({"version":1,"id":"hello","hello":{"role":"control","token":"a".repeat(64)}})
+                )["ok"],
+                true
+            );
+            let control_op = |action: &str| json!({"version":1,"id":"control","control":action,"params":{"sessionId":sid}});
+
+            let refusal = exchange(&mut operator, control_op("authorize_actuation"));
+            assert_eq!(refusal["ok"], false);
+            assert_eq!(refusal["error"]["code"], "ACTUATION_DISABLED");
+            assert_eq!(refusal["error"]["retryable"], false);
+            assert!(refusal.get("result").is_none());
+
+            // Retrying repeatedly must never eventually succeed.
+            for _ in 0..3 {
+                assert_eq!(
+                    exchange(&mut operator, control_op("authorize_actuation"))["error"]["code"],
+                    "ACTUATION_DISABLED"
+                );
+            }
+
+            // capabilities must report exactly what it reports for an unmodified Vision
+            // service — the real Node ultra-ipc.js client hard-rejects anything else (see
+            // the Node compatibility test). Confirmed here at the protocol level too.
+            let caps = exchange(
+                &mut observer,
+                json!({"version":1,"id":"caps","op":"capabilities","params":{}}),
+            )["result"]
+                .clone();
+            assert_eq!(caps["actuationSupported"], false);
+            assert_eq!(caps["actuationAuthorized"], false);
+
+            // Revocation is always safe, even disabled and even with nothing granted —
+            // it must never itself be refused by the boot flag.
+            assert_eq!(
+                exchange(&mut operator, control_op("revoke_actuation"))["result"]["actuationAuthorized"],
+                false
+            );
+
+            drop(observer);
+            drop(operator);
+            client.join().unwrap();
+            control.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn actuation_control_ops_still_require_the_control_role() {
+        let service = Service::new(Backend::Fixture, true);
+        let (mut observer, observer_peer) = UnixStream::pair().unwrap();
+        let secret = [b'a'; 64];
+        thread::scope(|scope| {
+            let client = scope.spawn(|| session(observer_peer, &service, &secret).unwrap());
+            let hello = exchange(
+                &mut observer,
+                json!({"version":1,"id":"hello","hello":{"role":"observer"}}),
+            );
+            let sid = hello["sessionId"].as_str().unwrap().to_owned();
+            // The OBSERVER connection itself tries to use the control plane directly —
+            // must be refused exactly like it already is for "authorize"/"revoke".
+            let attempt = exchange(
+                &mut observer,
+                json!({"version":1,"id":"c1","control":"authorize_actuation","params":{"sessionId":sid}}),
+            );
+            assert_eq!(attempt["error"]["code"], "UNAUTHORIZED");
+            drop(observer);
+            client.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn actuation_grant_is_isolated_between_sessions() {
+        let service = Service::new(Backend::Fixture, true);
+        let (mut observer_a, observer_a_peer) = UnixStream::pair().unwrap();
+        let (mut observer_b, observer_b_peer) = UnixStream::pair().unwrap();
+        let (mut operator, operator_peer) = UnixStream::pair().unwrap();
+        let secret = [b'a'; 64];
+        thread::scope(|scope| {
+            let client_a = scope.spawn(|| session(observer_a_peer, &service, &secret).unwrap());
+            let client_b = scope.spawn(|| session(observer_b_peer, &service, &secret).unwrap());
+            let control = scope.spawn(|| session(operator_peer, &service, &secret).unwrap());
+            let sid_a = exchange(
+                &mut observer_a,
+                json!({"version":1,"id":"hello","hello":{"role":"observer"}}),
+            )["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let sid_b = exchange(
+                &mut observer_b,
+                json!({"version":1,"id":"hello","hello":{"role":"observer"}}),
+            )["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                exchange(
+                    &mut operator,
+                    json!({"version":1,"id":"hello","hello":{"role":"control","token":"a".repeat(64)}})
+                )["ok"],
+                true
+            );
+
+            assert_eq!(
+                exchange(
+                    &mut operator,
+                    json!({"version":1,"id":"c1","control":"authorize_actuation","params":{"sessionId":sid_a}})
+                )["result"]["actuationAuthorized"],
+                true
+            );
+
+            let caps_a = exchange(
+                &mut observer_a,
+                json!({"version":1,"id":"caps","op":"capabilities","params":{}}),
+            )["result"]["actuationAuthorized"]
+                .clone();
+            let caps_b = exchange(
+                &mut observer_b,
+                json!({"version":1,"id":"caps","op":"capabilities","params":{}}),
+            )["result"]["actuationAuthorized"]
+                .clone();
+            assert_eq!(
+                caps_a, true,
+                "session A's own grant must be visible to session A"
+            );
+            assert_eq!(
+                caps_b, false,
+                "session B must never see session A's actuation grant as its own"
+            );
+
+            // Revoking A must never affect B (there is nothing to revoke on B anyway,
+            // but this also proves revoke is correctly scoped by sessionId).
+            assert_eq!(
+                exchange(
+                    &mut operator,
+                    json!({"version":1,"id":"c2","control":"revoke_actuation","params":{"sessionId":sid_b}})
+                )["result"]["actuationAuthorized"],
+                false
+            );
+            let caps_a_after = exchange(
+                &mut observer_a,
+                json!({"version":1,"id":"caps2","op":"capabilities","params":{}}),
+            )["result"]["actuationAuthorized"]
+                .clone();
+            assert_eq!(
+                caps_a_after, true,
+                "revoking an unrelated session's (never-granted) actuation ticket must never affect session A"
+            );
+
+            drop(observer_a);
+            drop(observer_b);
+            drop(operator);
+            client_a.join().unwrap();
+            client_b.join().unwrap();
             control.join().unwrap();
         });
     }
