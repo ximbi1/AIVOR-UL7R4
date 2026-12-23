@@ -23,8 +23,24 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> io::Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let usage = || io::Error::other("usage: aivor-vision --socket PATH [--x11 DISPLAY WINDOW_XID]");
+    let usage = || {
+        io::Error::other(
+            "usage: aivor-vision --socket PATH [--x11 DISPLAY WINDOW_XID] [--enable-actuation]",
+        )
+    };
+    // Drive 1.1a: an order-independent, off-by-default flag. Its mere presence never
+    // grants actuation to any session by itself — it only allows authorize_actuation to
+    // succeed at all (see server::Service::actuation_enabled). Extracted before the
+    // positional --socket/--x11 parsing below so its position in argv doesn't matter.
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let enable_actuation =
+        if let Some(position) = args.iter().position(|a| a == "--enable-actuation") {
+            args.remove(position);
+            true
+        } else {
+            false
+        };
+    let mut args = args.into_iter();
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--socket")) {
         return Err(usage());
     }
@@ -68,5 +84,5 @@ fn run() -> io::Result<()> {
         Some((display, id)) => capture::Backend::X11(Box::new(capture::X11::open(&display, id)?)),
         None => capture::Backend::Fixture,
     };
-    server::serve(&path, secret, backend)
+    server::serve(&path, secret, backend, enable_actuation)
 }
