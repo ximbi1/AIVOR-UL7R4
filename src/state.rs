@@ -304,6 +304,50 @@ mod tests {
     }
 
     #[test]
+    fn revoking_and_reauthorizing_actuation_mints_a_new_ticket_that_invalidates_the_previous_generation()
+     {
+        // Review fix: the independence test above revokes actuation once and stops —
+        // it never proves that a SUBSEQUENT reauthorization is a genuinely new
+        // generation, not a resumption of the old one. This is the actuation-plane
+        // mirror of state.rs's own close_and_revoke_drop_ownership_of_all_frames,
+        // which already proves exactly this for capture via ticket inequality. There is
+        // no actuation-owned resource to assert against yet in 1.1a (no physical
+        // action/insert exists to reject with a stale ticket the way state::insert()
+        // already does for capture) — ticket identity itself is the only thing to
+        // assert on at this layer, and it is asserted precisely here.
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+
+        assert!(state.set_act_grant(&id, true));
+        let first_generation = state.act_ticket(&id).unwrap();
+
+        state.set_act_grant(&id, false);
+        assert_eq!(
+            state.act_ticket(&id),
+            None,
+            "revocation must clear the ticket outright, not merely mark it stale"
+        );
+
+        assert!(state.set_act_grant(&id, true));
+        let second_generation = state.act_ticket(&id).unwrap();
+        assert_ne!(
+            first_generation, second_generation,
+            "reauthorizing after a revoke must mint a strictly new generation, never resume the revoked one"
+        );
+
+        // The old generation is gone for good — nothing reads it back as current, and a
+        // third revoke+reauthorize cycle keeps advancing, never cycling back.
+        assert_ne!(state.act_ticket(&id), Some(first_generation));
+        assert_eq!(state.act_ticket(&id), Some(second_generation));
+
+        state.set_act_grant(&id, false);
+        assert!(state.set_act_grant(&id, true));
+        let third_generation = state.act_ticket(&id).unwrap();
+        assert_ne!(third_generation, first_generation);
+        assert_ne!(third_generation, second_generation);
+    }
+
+    #[test]
     fn set_act_grant_is_idempotent_and_scoped_to_observer_sessions() {
         let mut state = State::default();
         let observer = state.open(Role::Observer).unwrap();

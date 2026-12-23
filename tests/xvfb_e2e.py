@@ -160,6 +160,44 @@ def exercise(binary, window_id, width, height, bus, pause_process=None):
     print(f"X11 {width}×{height}, AT-SPI {bus}: passed", flush=True)
 
 
+def node_ultra_ipc_compat_check(binary, cli, window_id):
+    """Drive 1.1a: the same real-ultra-ipc.js capabilities check as
+    tests/node_compatibility.rs, but against the real X11 backend (bound to an
+    actual Xvfb GTK window) instead of the fixture backend — confirming the
+    off-by-default actuation plane is equally invisible to the real AIVOR CLI
+    client when the service is observing a genuine window, not just a
+    synthetic one. No --enable-actuation is passed.
+    """
+    with tempfile.TemporaryDirectory(prefix="vision-node-x11-") as directory:
+        path = Path(directory) / "vision.sock"
+        token = secrets.token_hex(32)
+        with process(
+            [binary, "--socket", str(path), "--x11", os.environ["DISPLAY"], str(window_id)],
+            stdin=subprocess.PIPE,
+        ) as service:
+            service.stdin.write((token + "\n").encode())
+            service.stdin.close()
+            for _ in range(120):
+                if path.exists() and path.stat().st_mode & 0o777 == 0o600:
+                    break
+                assert service.poll() is None, "Ultra failed to bind the test window"
+                time.sleep(0.025)
+            script = (
+                "const { connectUltra } = require(" + json.dumps(str(Path(cli) / "src/ultra-ipc.js")) + ");\n"
+                "(async () => {\n"
+                "  const session = await connectUltra(" + json.dumps(str(path)) + ", 'x11');\n"
+                "  const captureAuthorized = await session.authorized();\n"
+                "  if (captureAuthorized !== false) {\n"
+                "    throw new Error('expected captureAuthorized === false, got ' + captureAuthorized);\n"
+                "  }\n"
+                "  session.close();\n"
+                "  process.exit(0);\n"
+                "})().catch(error => { console.error(error); process.exit(1); });\n"
+            )
+            subprocess.run(["node", "-e", script], check=True)
+    print("X11 real backend, Node ultra-ipc.js capabilities compat: passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default=str(ROOT / "target/debug/aivor-vision"))
@@ -178,6 +216,7 @@ def main():
         exercise(args.binary, target, 420, 270, "absent")
         exercise(args.binary, target, 420, 270, "stalled")
         if args.cli:
+            node_ultra_ipc_compat_check(args.binary, args.cli, target)
             env = dict(os.environ, AIVOR_ULTRA_TEST_BIN=args.binary, AIVOR_ULTRA_TEST_X11=str(target))
             command = ["node", "--test"]
             if args.configured_model_home:

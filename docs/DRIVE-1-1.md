@@ -105,9 +105,9 @@ invocar el plano de control, confirmado explícitamente por test
 ## Validación
 
 - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
-- `cargo test --locked`: 11 tests unitarios (`state.rs` + `fixture.rs`) + 5 tests de
+- `cargo test --locked`: 12 tests unitarios (`state.rs` + `fixture.rs`) + 5 tests de
   integración existentes de Vision 1-3 (`tests/ipc.rs`, sin tocar sus aserciones) + 1 test
-  de compatibilidad cruzada con el cliente Node real (`tests/node_compatibility.rs`) — 17
+  de compatibilidad cruzada con el cliente Node real (`tests/node_compatibility.rs`) — 18
   en total, todos en verde.
 - Regresión intencional verificada: se forzó temporalmente `actuationSupported: true` en
   la respuesta de `capabilities` y se confirmó que `tests/node_compatibility.rs` lo
@@ -116,6 +116,47 @@ invocar el plano de control, confirmado explícitamente por test
   prueba lo que dice probar, no solo que pasa por casualidad.
 - Comparación completa contra `main` (`origin/main`, commit `7f71c95`): mismo número de
   tests de Vision 1-3, cero regresión.
+
+### Refuerzos de la revisión (antes de mergear)
+
+1. **Limpieza garantizada de `tests/node_compatibility.rs` ante panic, timeout o error de
+   arranque.** El cuerpo del test dejaba la terminación del proceso hijo y el borrado del
+   directorio temporal al final de una ejecución lineal con éxito — un panic en cualquier
+   aserción intermedia, o un timeout esperando el socket, se saltaba esa limpieza por
+   completo. Corregido con un guard RAII (`ServiceGuard`, `impl Drop`) construido en el
+   mismo instante en que el proceso hijo existe: `Drop::drop` mata y recoge el proceso y
+   borra el directorio del socket incondicionalmente, incluso durante un *unwind* de panic
+   (la crate usa la estrategia de panic por defecto, no `panic = "abort"`). Verificado
+   insertando temporalmente un `panic!()` justo después de `wait_for_socket()` y
+   confirmando que no queda ni directorio en `/tmp` ni proceso `aivor-vision` huérfano tras
+   la ejecución — luego revertido.
+2. **Regresión real GTK/X11/AT-SPI de Vision 3 ejecutada en Xvfb contra el binario de esta
+   rama.** `tests/xvfb_e2e.py --large` (mismo invocado que documenta `VISION-3.md`): las 5
+   comprobaciones de escena (`live`/`absent`/`stalled`/`broken`/downscale 2000×900) pasan
+   sin tocar sus aserciones. Además, se añadió una comprobación nueva y específica de esta
+   entrega — `node_ultra_ipc_compat_check()` en `tests/xvfb_e2e.py`, invocada cuando se pasa
+   `--cli`: arranca el binario real con el backend **X11** (una ventana GTK real en Xvfb,
+   no el fixture) sin `--enable-actuation`, y ejecuta la misma comprobación de
+   `tests/node_compatibility.rs` (el `ultra-ipc.js` real, `connectUltra(socket, 'x11')`,
+   `.authorized()` debe resolver sin lanzar) contra ese backend — confirmando que el
+   interruptor de modo Drive es igual de invisible para el cliente real observando una
+   ventana genuina que observando el fixture. Ejecutado con `--cli` apuntando a un
+   checkout real de AIVOR CLI en este mismo PR: las 24 pruebas de
+   `test/ultra-vision.test.js` (AIVOR CLI, suite completa de Vision 2/3, sin modificar)
+   también pasaron contra el binario de esta rama, además de la nueva comprobación de
+   compatibilidad.
+3. **Prueba reforzada de que revocar y reautorizar actuación invalida la generación
+   anterior.** La prueba de independencia original revocaba actuación una vez y se
+   detenía, sin probar que una reautorización posterior fuera una generación genuinamente
+   nueva. Añadida `revoking_and_reauthorizing_actuation_mints_a_new_ticket_that_invalidates_the_previous_generation`
+   (`state.rs`) — equivalente, para el plano de actuación, de la prueba ya existente para
+   captura (`close_and_revoke_drop_ownership_of_all_frames`): confirma que revocar limpia
+   el ticket por completo (no lo deja "caducado pero presente"), que reautorizar produce
+   un valor distinto en cada uno de tres ciclos consecutivos, y que ningún ticket antiguo
+   vuelve a leerse como vigente. Reforzada también la prueba de nivel de wire
+   (`actuation_grant_is_independent_of_capture_grant_over_the_wire`, `server.rs`) con un
+   ciclo adicional de revocar→reautorizar sobre la conexión real, confirmando que el plano
+   de actuación nunca queda bloqueado permanentemente por su propio historial.
 
 ## Diseño congelado para PRs futuros (no implementado en 1.1a)
 
