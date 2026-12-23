@@ -4,19 +4,18 @@ Handbook de arquitectura, implementación y validación de la serie Drive 1.1. E
 público normativo vive en [`docs/IPC-v1.md`](IPC-v1.md) — este documento no lo duplica,
 solo explica por qué está diseñado así y cómo se ha validado.
 
-## Alcance de esta entrega: Drive 1.1a
-
-Solo esta primera entrega está implementada. **Cero actuación física. Cero cambios en
-AIVOR CLI. Cero cambios en Runtime 2.2.** El resto de la serie (1.1b–1.1e) está diseñada
-pero no implementada — ver «Diseño congelado para PRs futuros» al final.
+## Alcance de la serie
 
 | PR | Contenido | Estado |
 |---|---|---|
-| **1.1a** | Permisos de actuación independientes + plano de control + interruptor de modo Drive | **Esta entrega** |
-| 1.1b | XTest clic/movimiento, inalcanzable por IPC hasta 1.1c | Diseño, no implementado |
+| 1.1a | Permisos de actuación independientes + plano de control + interruptor de modo Drive | Mergeado |
+| **1.1b** | Backend XTest de clic/movimiento, validado de forma aislada, inalcanzable por IPC hasta 1.1c | **Esta entrega** |
 | 1.1c | Parada de emergencia (XInput2 + doble-Escape) | Diseño, no implementado |
 | 1.1d | Teclado (XTest + `keysyms`) | Diseño, no implementado |
 | 1.1e | Scroll + AT-SPI `act_invoke` | Diseño, no implementado |
+
+**Cero cambios en AIVOR CLI. Cero cambios en Runtime 2.2. Cero actuación física
+alcanzable por IPC en ningún build real** — ver §«Drive 1.1b» para la garantía exacta.
 
 ## Por qué el orden cambió respecto al primer borrador
 
@@ -158,47 +157,224 @@ invocar el plano de control, confirmado explícitamente por test
    ciclo adicional de revocar→reautorizar sobre la conexión real, confirmando que el plano
    de actuación nunca queda bloqueado permanentemente por su propio historial.
 
+## Drive 1.1b — backend XTest de clic y movimiento
+
+### Garantía central: inalcanzable por IPC hasta Drive 1.1c
+
+El backend está **completo y probado**, pero `server.rs` refuta `act_move`/`act_click`/
+`act_release_all` incondicionalmente con `ACTUATION_UNSUPPORTED` en cualquier build real.
+El gate es una única función, `Service::actuation_physically_available()`, que en todo
+build que no sea `cfg(test)` devuelve `false` sin ninguna condición — ni el flag
+`--enable-actuation`, ni un ticket de actuación concedido, ni ninguna combinación de
+ambos puede hacer que devuelva `true`. `capabilities.actuationSupported` lee exactamente
+de esa misma función, nunca de un valor independiente que pudiera desincronizarse.
+
+El único mecanismo que permite a la suite de pruebas de este propio PR ejercitar el
+camino de IPC real es un campo `#[cfg(test)]` (`force_actuation_reachable`) que no existe
+en absoluto fuera de `cargo test` — no es una bandera de configuración, un argumento de
+arranque, ni nada alcanzable desde un binario compilado normalmente.
+
+### Arquitectura
+
+- `Cargo.toml`: feature `xtest` de `x11rb` habilitada (sin dependencias nuevas — el mismo
+  crate que ya provee `composite`/`damage`/`randr`).
+- `capture/mod.rs`: `ActuationTarget` (ancla de coordenadas + tamaño de frame + punto
+  solicitado), `Button`, y `ActuationFailure { code, physical_effect }` — ver más abajo.
+  `Snapshot` gana `window_rect: Option<[i32;4]>` (la geometría real en coordenadas de
+  root en el momento exacto de la captura; `None` para el backend `fixture`).
+- `capture/x11.rs`: los métodos `act_move`/`act_click`/`release_all` viven en el mismo
+  `impl X11` que ya posee la conexión y la ventana vinculada — no se creó un módulo
+  `input/` separado como sugería el borrador original del plan; mantener todo en una sola
+  conexión X11 evita problemas de ownership sin ganar nada a cambio, dado que solo existe
+  una ventana vinculada por proceso. Se documenta aquí como una desviación menor,
+  puramente de organización de ficheros, del diseño original.
+- `state.rs`: `Frame` gana `anchor: Option<[i32;4]>` (mismo propósito que
+  `Snapshot.window_rect`, persistido junto al frame); nueva tabla de deduplicación por
+  sesión (`action_lookup`/`begin_action`/`finish_action`, tipos `ActionStatus`/
+  `ActionLookup`).
+- `server.rs`: `actuate()` es el único punto de entrada físico — spawean un hilo
+  (`vision-actuate`, mismo patrón que `observe()`'s `vision-capture`), serializado con la
+  captura a través del mismo `Arc<Mutex<Backend>>`.
+
+### Transformación de coordenadas y revalidación (`X11::resolve_target`)
+
+`x`/`y` llegan en el espacio de píxeles del frame (igual que `inspect`). Se transforman a
+coordenadas de root reutilizando el `anchor_rect` guardado junto al frame en el momento
+de la captura, y **antes de enviar cualquier evento físico** se revalida:
+
+1. **Identidad** (`X11::current()`, ya existente desde Vision 3 — PID + hora de arranque).
+2. **Geometría, tolerancia cero** contra el `anchor_rect` — cualquier diferencia de
+   posición o tamaño, por mínima que sea, es `TARGET_CHANGED`.
+3. **Ventana receptora efectiva**: no basta con que la ventana vinculada exista con la
+   geometría correcta — hay que probar que ES la ventana que de verdad recibiría el
+   evento en ese punto exacto, ahora mismo. Se resuelve recorriendo `QueryTree` del root
+   de arriba hacia abajo (orden de stacking, el *último* hijo listado es el más alto),
+   encontrando el primer hijo mapeado cuyo rectángulo cubre el punto, y comprobando que
+   la ventana vinculada es ese hijo o un descendiente suyo (se camina hacia arriba desde
+   la ventana vinculada vía `QueryTree.parent` hasta encontrar ese hijo o el root). Esto
+   nunca mueve el puntero real para comprobarlo — es puramente geométrico. Una ventana
+   distinta cubriendo el punto (el escenario de oclusión) da `TARGET_OCCLUDED`, sin
+   enviar ningún evento.
+4. **Para `act_click`, la revalidación 2–3 se repite DESPUÉS de enviar el `Motion`** —
+   pasar el puntero por encima de un elemento puede por sí mismo cambiar la interfaz
+   (tooltips, menús). El `ButtonPress`/`ButtonRelease` solo se envían si esa segunda
+   comprobación también pasa.
+
+**Limitación residual, documentada, no "resuelta":** entre cualquiera de estas
+comprobaciones y el envío real del evento XTest existe una ventana de tiempo que X11 no
+permite cerrar atómicamente sin bloquear el servidor X completo — lo cual este backend no
+hace. `resolve_target` minimiza esa ventana (revalida lo más tarde posible, justo antes de
+cada envío) pero no la elimina. La comprobación de ventana receptora tampoco desciende a
+subventanas internas de un mismo toplevel — en la práctica GTK (y la mayoría de
+tookits modernos) no crea una ventana X11 por widget, así que no hay nada más fino que
+resolver para clic/movimiento; se documenta como límite conocido, no como garantía
+inexistente.
+
+### Seguimiento de botones y liberación (`held`, `release_all`)
+
+`X11` mantiene `held: Option<u8>` — el botón que ESTE proceso dejó presionado sin soltar
+todavía. Nunca representa al usuario real (XTest no puede observar eso). `act_click`
+envía `Motion` → revalida → `ButtonPress` (marca `held`) → `ButtonRelease`
+**incondicional** (nunca gateado por cancelación, geometría, ni receptor — un botón
+presionado y no soltado es estrictamente peor que un clic cuyo objetivo cambió después
+de presionar). `release_all()` usa el `root` cacheado en `connect()` (no una consulta de
+geometría en vivo), precisamente para seguir funcionando cuando la ventana ya esté a
+medio destruir. Verificado contra el servidor X real, no solo por inspección de código:
+`release_all_actually_releases_a_physically_pressed_button` presiona un botón real,
+consulta `QueryPointer` (campo `mask`) para confirmar que el servidor X lo reporta como
+presionado, llama a `release_all()`, y vuelve a consultar para confirmar que ya no lo
+está.
+
+### Clasificación Rejected vs. Uncertain (`ActuationFailure`)
+
+```rust
+pub struct ActuationFailure { pub code: &'static str, pub physical_effect: bool }
+```
+
+Regla única: todo lo que ocurre **antes** del primer `send_event` se convierte, vía
+`From<&'static str>`, en `physical_effect: false` (Rejected — seguro reintentar con un
+`clientActionId` nuevo). Todo lo que ocurre **en o después** de esa primera llamada —
+incluido el propio `send_event` fallando, cuyo éxito real queda sin confirmar, nunca
+probado como "no ocurrió" — se marca explícitamente `true` (Uncertain). Esta es una regla
+deliberadamente simple y conservadora: no se intenta distinguir con más granularidad
+cuál de los posibles eventos posteriores falló, porque hacerlo con precisión perfecta no
+es posible sin una garantía atómica que X11 no ofrece — ante la duda, se clasifica como
+Uncertain, nunca como seguro.
+
+### Deduplicación (`state.rs`)
+
+Tabla por sesión, indexada por `clientActionId`, cada entrada recordando el `Ticket` de
+actuación bajo el que se registró. Una búsqueda compara ese ticket con el vigente: si no
+coincide, la entrada es invisible — se trata como si nunca hubiera existido (`Fresh`),
+exactamente el requisito "no permitir que solicitudes antiguas reenviadas recuperen
+capacidad de actuación bajo una nueva generación". `Succeeded`/`Uncertain`/`Rejected` se
+devuelven siempre desde caché, sin re-ejecutar — `Uncertain` nunca se reintenta
+automáticamente, por nadie, ni siquiera tras expirar cualquier límite de memoria (al
+llenarse la tabla de una sesión, se rechazan IDs nuevos con `LIMIT_EXCEEDED`; nunca se
+desaloja una entrada existente para hacer sitio).
+
+### Cancelación cooperativa real (`actuate()`)
+
+Un hilo de trabajo (`vision-actuate`) ejecuta la acción; el hilo despachador espera con
+`recv_timeout`. Si el despachador agota su plazo, **no se limita a dejar de esperar**:
+marca explícitamente un `AtomicBool` compartido (`cancel_requested`) antes de devolver
+`TIMEOUT` al cliente. El cierre que se ejecuta dentro del hilo de trabajo comprueba, antes
+de cada evento físico individual, tres condiciones — ese `AtomicBool`, que el ticket de
+actuación siga siendo el mismo con el que empezó, y que el socket del cliente siga
+conectado (`peer_open`) — deteniéndose en el acto si cualquiera falla, sin enviar el
+siguiente evento. Probado de extremo a extremo
+(`a_dispatcher_timeout_marks_the_action_uncertain_and_actually_stops_the_worker`): se
+fuerza un timeout real, se confirma que el despachador responde `TIMEOUT` antes de que el
+worker termine, y que el worker efectivamente nota la señal y se detiene por sí mismo
+poco después — no simplemente que el canal se abandona. La acción queda registrada como
+`Uncertain`, nunca como "cancelada con éxito".
+
+### Validación
+
+- **Hito principal, backend real, sin IPC**: `real_click_on_a_gtk_button_actually_toggles_its_application_state`
+  (`capture/x11.rs`, bajo Xvfb) — clic real sobre un botón GTK (`tests/x11_click_fixture.py`,
+  ventana nueva con un botón que cambia de estado y emite una línea JSON por clic),
+  verificado por el propio cambio de estado de la aplicación, no solo por que XTest
+  aceptó la petición.
+- **Coordenadas y escalado**: `coordinates_still_land_correctly_when_the_frame_was_downscaled`
+  — ventana de 2200×1300 (fuerza el mismo divisor de reescalado entero que ya usa
+  `capture()`), clic real a través de esa transformación.
+- **Ventanas ocluidas**: `an_occluding_window_refuses_the_click_before_sending_any_physical_event`
+  — segunda ventana real cubriendo el punto, `TARGET_OCCLUDED`, verificado por código que
+  ningún evento se envía antes de esa comprobación.
+- **Cambios de geometría**: `a_geometry_change_since_capture_refuses_the_click` — se mueve
+  la ventana real tras la captura, `TARGET_CHANGED`.
+- **Liberación de botones**: `release_all_actually_releases_a_physically_pressed_button` —
+  verificado contra el servidor X real vía `QueryPointer`.
+- **Permisos revocados, generaciones, dedup, timeout, ausencia de acceso público**:
+  suite completa en `server.rs` (`act_ops_refuse_physical_availability_by_default...`,
+  `act_move_requires_an_active_actuation_ticket`, `revoking_actuation_blocks_further_actions_immediately`,
+  `dedup_prevents_re_execution_within_a_generation_but_allows_it_fresh_after_reauthorization`,
+  `a_dispatcher_timeout_marks_the_action_uncertain_and_actually_stops_the_worker`,
+  `a_rejected_action_before_any_physical_event_preserves_its_exact_error_code_on_replay`,
+  `an_uncertain_action_is_reported_consistently_and_is_never_silently_replayed`,
+  `reusing_a_client_action_id_with_different_parameters_is_a_conflict`,
+  `an_expired_or_unknown_frame_is_refused_before_any_actuation_is_attempted`,
+  `a_frame_with_no_coordinate_anchor_refuses_actuation`,
+  `act_release_all_requires_physical_availability_but_never_a_ticket`) — todas llaman
+  directamente a las funciones de dispatch reales (`act_move`/`act_click`/
+  `act_release_all`/`actuate`), nunca a una simulación paralela.
+- **Referencias visuales caducadas**: reutiliza exactamente el mismo mecanismo de TTL y
+  `state::frame()` que ya usan `observe`/`inspect` desde Vision 1 (sin código nuevo que
+  probar por separado) — `FRAME_UNAVAILABLE` para un `frameId` desconocido ya cubierto
+  explícitamente (`an_expired_or_unknown_frame_is_refused_before_any_actuation_is_attempted`).
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- `cargo test --locked`: 33 tests unitarios + 5 de integración Vision 1-3 (sin modificar)
+  + 1 de compatibilidad Node — 39 en total.
+- **Regresión completa de Vision bajo Xvfb**, incluido el cliente real de AIVOR CLI:
+  `tests/xvfb_e2e.py --large --cli <checkout>` — las 5 escenas de Vision 3
+  (`live`/`absent`/`stalled`/`broken`/downscale grande) más las 24 pruebas reales de
+  `test/ultra-vision.test.js` (AIVOR CLI, Vision 2/3, sin modificar) pasan contra el
+  binario de esta rama.
+- Comparación completa contra `main` (`origin/main`, commit `e449fe9` — Drive 1.1a ya
+  mergeado): 18 tests allí, 39 aquí, cero regresión.
+
 ## Diseño congelado para PRs futuros (no implementado en 1.1a)
 
-Puntos explícitamente identificados en la revisión de este plan, documentados aquí para
-que el PR correspondiente los implemente — ninguno se resuelve en 1.1a:
+Puntos identificados en la revisión de 1.1a. Dos de los cuatro ya están implementados en
+esta entrega (1.1b); los otros dos siguen pendientes, vinculantes para 1.1c:
 
-1. **Protección frente al reenvío de solicitudes antiguas bajo una nueva generación de
-   autorización.** La deduplicación de `clientActionId` (1.1b+) debe indexarse por
-   `(generación_de_ticket, clientActionId)`, nunca solo por `clientActionId` — al revocar
-   y volver a autorizar (nueva generación), ninguna entrada de la generación anterior
-   puede influir sobre la nueva, ni como "ya ejecutado" ni como licencia para repetir una
-   acción de resultado incierto.
-2. **Cancelación efectiva del worker al alcanzar su deadline, no solo del consumidor que
-   espera el resultado.** `recv_timeout`/un timeout del lado del dispatcher IPC no detiene
-   un hilo de Rust — un worker de actuación (1.1b+) debe comprobar una bandera de parada
-   cooperativa y el ticket vigente (epoch) antes de **cada evento físico individual**, no
-   solo una vez al principio del lote, y debe completar su propia secuencia de liberación
-   de forma independiente de si alguien sigue esperando su respuesta.
+1. ~~**Protección frente al reenvío de solicitudes antiguas bajo una nueva generación de
+   autorización.**~~ **Implementado en 1.1b** — `state.rs`'s tabla de deduplicación indexa
+   exactamente por `(generación_de_ticket, clientActionId)`, verificado por test
+   (`a_stale_generation_entry_is_invisible_to_the_new_generation_and_can_start_fresh`,
+   `dedup_prevents_re_execution_within_a_generation_but_allows_it_fresh_after_reauthorization`).
+2. ~~**Cancelación efectiva del worker al alcanzar su deadline.**~~ **Implementado en
+   1.1b** — ver «Cancelación cooperativa real» arriba, verificado de extremo a extremo
+   contra un timeout real, no simulado.
 3. **Prohibición del rearme mientras existan operaciones antiguas o recursos pendientes de
    liberar.** `clear_emergency_stop` (1.1c) no debe poder ejecutarse mientras haya
    workers de actuación todavía en curso o recursos (teclas/botones) retenidos sin
    liberar — el rearme debe esperar (o forzar) esa liberación primero, nunca reabrir el
-   permiso de actuar con retenciones físicas aún pendientes.
+   permiso de actuar con retenciones físicas aún pendientes. Sigue pendiente: 1.1b no
+   tiene ningún concepto de "rearme" todavía.
 4. **Si el monitor de emergencia deja de funcionar, la actuación debe deshabilitarse de
    forma segura.** El hilo de monitorización XInput2 (1.1c) es, por diseño, la única
    garantía de parada independiente de AIVOR CLI/IPC/modelo. Si ese hilo muere, se
    desconecta de X11, o deja de poder leer eventos raw, el servicio debe tratarlo como un
    fallo de seguridad y deshabilitar la actuación (equivalente a una parada de emergencia
    permanente hasta reinicio), nunca continuar operando "como si" el kill-switch siguiera
-   activo.
-
-Ninguno de estos cuatro puntos se implementa por adelantado en 1.1a — quedan como
-requisitos de diseño vinculantes para el PR que corresponda (2 y 4 para 1.1c, 1 y 3
-también para 1.1c en la parte de rearme, 1 además relevante desde 1.1b).
+   activo. Sigue pendiente: no existe ningún monitor todavía en 1.1b.
 
 ## Atribución
 
-Sin cambios de atribución en 1.1a — no se ha portado ningún fichero/patrón de Freefall
-todavía (eso empieza en 1.1b con XTest). `THIRD_PARTY_NOTICES.md` no se modifica en esta
-entrega.
+**Sin nuevas entradas en `THIRD_PARTY_NOTICES.md` en esta entrega.** El backend XTest de
+1.1b se implementó directamente contra el protocolo XTEST público (vía `x11rb`, ya
+dependencia del proyecto desde Vision 3) usando conocimiento general del protocolo, **sin
+leer ni portar el código Rust real de Freefall para esta parte** (`XTestInput`/
+`keysyms.rs`/`monitor.rs` de la auditoría original) — el diseño está *informado* por los
+patrones que esa auditoría describió (seguimiento de botones retenidos, verificación de
+objetivo, etc.), pero el código en sí es nuevo, no adaptado. Si una fase posterior
+(1.1c en adelante) sí porta código Freefall concreto línea por línea, esa entrega añadirá
+su propia fila a `THIRD_PARTY_NOTICES.md` en ese momento, con la misma disciplina que
+Vision 3 ya estableció — no se declara una atribución que no corresponde.
 
-## Archivos de esta entrega
+## Archivos de 1.1a (histórico)
 
 **Modificados**: `src/main.rs` (flag `--enable-actuation`), `src/state.rs` (ticket de
 actuación independiente + tests), `src/server.rs` (control-plane ops, `capabilities`,
@@ -208,3 +384,17 @@ nuevo código de error, tests), `docs/IPC-v1.md` (contrato normativo ampliado).
 
 **Sin tocar**: `src/capture/*`, `src/fixture.rs`, `src/wire.rs`, cualquier fichero de
 `AIVOR_CLI/`, cualquier fichero de Runtime 2.2.
+
+## Archivos de esta entrega (1.1b)
+
+**Modificados**: `Cargo.toml` (feature `xtest`), `src/capture/mod.rs` (`ActuationTarget`,
+`Button`, `ActuationFailure`, dispatch de `Backend`), `src/capture/x11.rs`
+(`act_move`/`act_click`/`release_all`, resolución de geometría/receptor, tests Xvfb),
+`src/state.rs` (anclaje de coordenadas por frame, tabla de deduplicación + tests),
+`src/server.rs` (dispatch de actuación, `actuate()`, gate de disponibilidad física,
+tests), `docs/IPC-v1.md` (nuevas operaciones), este documento.
+
+**Nuevo**: `tests/x11_click_fixture.py` (fixture GTK con botón reactivo).
+
+**Sin tocar**: `src/fixture.rs`, `src/wire.rs`, `src/main.rs`, cualquier fichero de
+`AIVOR_CLI/`, cualquier fichero de Runtime 2.2, `THIRD_PARTY_NOTICES.md`.

@@ -20,6 +20,52 @@ pub struct Snapshot {
     pub width: usize,
     pub height: usize,
     pub perception: Option<Value>,
+    // Drive 1.1b: the window's rect in root-window coordinates at the exact moment this
+    // snapshot was captured — `None` for the fixture backend (no real window, no sensible
+    // coordinate space to act on). This is the anchor a later act_click/act_move against
+    // this same frame transforms its frame-pixel coordinates through, and re-validates
+    // (zero tolerance) against the window's CURRENT geometry before sending anything.
+    pub window_rect: Option<[i32; 4]>,
+}
+
+// Drive 1.1b: everything an actuation call against a specific, already-captured frame
+// needs to transform frame-pixel coordinates into real root-window coordinates, and for
+// the X11 backend to revalidate that the anchor still matches current geometry before
+// acting. Fixture has no window at all, so it never constructs one of these for anything
+// but immediate rejection.
+pub struct ActuationTarget {
+    pub anchor_rect: [i32; 4],
+    pub frame_size: [usize; 2],
+    pub point: [i64; 2],
+}
+
+#[derive(Clone, Copy)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+// Drive 1.1b: distinguishes "refused before touching hardware" from "a physical event
+// was already sent (or its own confirmation failed) when this happened" — the exact
+// distinction the dedup table needs to tell Rejected (safe to let a client retry with a
+// fresh id) from Uncertain (never silently retried, by anyone). `physical_effect: false`
+// is the default via the `From<&'static str>` conversion below, which every early,
+// pre-flight `?`-propagated error uses — a call site must explicitly opt into `true` at
+// the exact point a send_event call has been made or attempted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ActuationFailure {
+    pub code: &'static str,
+    pub physical_effect: bool,
+}
+
+impl From<&'static str> for ActuationFailure {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            physical_effect: false,
+        }
+    }
 }
 
 impl Backend {
@@ -41,8 +87,47 @@ impl Backend {
                 width: fixture::WIDTH,
                 height: fixture::HEIGHT,
                 perception: None,
+                window_rect: None,
             }),
             Self::X11(backend) => backend.capture(deadline, allowed),
+        }
+    }
+
+    // Drive 1.1b: `cancel` is checked immediately before EVERY individual physical event
+    // this call may send (motion, then press, then release for a click) — never only
+    // once up front. It folds together the cooperative-stop flag, the actuation ticket's
+    // own generation, and the client socket's liveness; the caller (server.rs) owns what
+    // exactly that means, this layer only calls it at the right moments.
+    pub fn act_move(
+        &mut self,
+        target: ActuationTarget,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), ActuationFailure> {
+        match self {
+            Self::Fixture => Err("ACTUATION_UNSUPPORTED".into()),
+            Self::X11(backend) => backend.act_move(target, cancel),
+        }
+    }
+
+    pub fn act_click(
+        &mut self,
+        target: ActuationTarget,
+        button: Button,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), ActuationFailure> {
+        match self {
+            Self::Fixture => Err("ACTUATION_UNSUPPORTED".into()),
+            Self::X11(backend) => backend.act_click(target, button, cancel),
+        }
+    }
+
+    // Best-effort, unconditional: releases whatever THIS process still holds down,
+    // regardless of target validity, geometry, or cancellation — the one actuation
+    // operation that must never itself be refused by any of the checks the others are
+    // built on. A no-op for the fixture backend (it never holds anything).
+    pub fn release_all(&mut self) {
+        if let Self::X11(backend) = self {
+            backend.release_all();
         }
     }
 }

@@ -9,6 +9,12 @@ pub const FRAME_TTL: Duration = Duration::from_secs(10);
 const SESSION_BYTES: usize = 8 * 1024 * 1024;
 const TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_FRAMES: usize = 2;
+// Drive 1.1b: bounds memory for a single session's action-dedup table. Reaching it
+// refuses NEW client-chosen ids outright (LIMIT_EXCEEDED) rather than evicting an
+// existing entry — an Uncertain entry in particular must never be silently dropped just
+// to make room, since dropping it is indistinguishable from "safe to repeat" to a client
+// that later resends the same id.
+const MAX_ACTIONS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -17,11 +23,21 @@ pub enum Role {
 }
 
 pub type Ticket = u64;
+// Drive 1.1b: pixels, pixel dimensions, expiry, and (X11 only) the root-coordinate anchor
+// a later actuation transforms frame-pixel coordinates through.
+pub type FrameView = (Arc<[u8]>, [usize; 2], Instant, Option<[i32; 4]>);
 
 struct Frame {
     size: [usize; 2],
     pixels: Arc<[u8]>,
     expires: Instant,
+    // Drive 1.1b: the window's root-coordinate rect at the moment THIS frame was
+    // captured (`capture::Snapshot::window_rect`) — `None` for the fixture backend.
+    // act_click/act_move revalidate this against the window's CURRENT geometry (zero
+    // tolerance) before transforming a frame-pixel coordinate through it; a frame with no
+    // anchor can never back an actuation, by construction, not by a runtime check anyone
+    // could forget.
+    anchor: Option<[i32; 4]>,
 }
 
 struct Session {
@@ -36,6 +52,47 @@ struct Session {
     // permission plumbing Drive 1.1b+ will read from.
     act_grant: Option<Ticket>,
     frames: HashMap<String, Frame>,
+    // Drive 1.1b: client-chosen action ids, scoped to this session, never cleared
+    // eagerly on revoke/reauthorize — see ActionLookup's doc comment for why a stale
+    // generation's entries are simply never matched again, rather than deleted.
+    actions: HashMap<String, ActionRecord>,
+}
+
+// Drive 1.1b: the four outcomes a physical actuation request may end in, exactly as
+// required: an action that was refused before any physical event was sent is distinct
+// from one whose effect is genuinely unknown because it was interrupted mid-flight.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActionStatus {
+    Pending,
+    Succeeded,
+    Rejected,
+    Uncertain,
+}
+
+struct ActionRecord {
+    ticket: Ticket,
+    params_hash: u64,
+    status: ActionStatus,
+    // Only meaningful (Some) when `status == Rejected` — the specific reason a Rejected
+    // action never sent any physical event, so a repeated lookup reports the exact same
+    // error a fresh attempt would have, instead of a generic one.
+    error: Option<&'static str>,
+}
+
+// Drive 1.1b: what a caller should do with a given (clientActionId, params) pair before
+// dispatching anything. The ticket generation is baked into the lookup itself (not
+// exposed to the caller) — an entry recorded under a DIFFERENT (older or newer, though in
+// practice only older ever occurs) ticket than the one currently in force is reported as
+// `Fresh`, exactly as if it had never been seen. This is what makes resending a
+// clientActionId after a revoke+reauthorize harmless: it can start a brand new action,
+// but it can never read back — let alone silently replay — anything from the generation
+// that no longer holds the authorization.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActionLookup {
+    Fresh,
+    InFlight,
+    Known(ActionStatus, Option<&'static str>),
+    Conflict,
 }
 
 #[derive(Default)]
@@ -63,6 +120,7 @@ impl State {
                         grant: None,
                         act_grant: None,
                         frames: HashMap::new(),
+                        actions: HashMap::new(),
                     },
                 );
                 return Ok(id);
@@ -132,6 +190,91 @@ impl State {
         self.sessions.get(id)?.act_grant
     }
 
+    // Drive 1.1b: read-only — never mutates, never records a Pending entry itself. A
+    // caller must follow `Fresh` with `begin_action` before actually dispatching
+    // anything, so a lookup alone can be used freely (including from a second,
+    // independent check) without any side effect on the table.
+    pub fn action_lookup(
+        &self,
+        session_id: &str,
+        client_action_id: &str,
+        ticket: Ticket,
+        params_hash: u64,
+    ) -> Option<ActionLookup> {
+        let session = self.sessions.get(session_id)?;
+        let Some(record) = session.actions.get(client_action_id) else {
+            return Some(ActionLookup::Fresh);
+        };
+        if record.ticket != ticket {
+            // A different generation recorded this id — it is not "this" action at all
+            // from the current generation's point of view.
+            return Some(ActionLookup::Fresh);
+        }
+        if record.params_hash != params_hash {
+            return Some(ActionLookup::Conflict);
+        }
+        Some(match record.status {
+            ActionStatus::Pending => ActionLookup::InFlight,
+            other => ActionLookup::Known(other, record.error),
+        })
+    }
+
+    // Records a NEW Pending entry. Callers must have just observed `Fresh` from
+    // `action_lookup` under the exact same ticket — this does not re-check that itself,
+    // since the two must be called back to back under the same state-lock critical
+    // section to avoid a TOCTOU gap between them.
+    pub fn begin_action(
+        &mut self,
+        session_id: &str,
+        client_action_id: &str,
+        ticket: Ticket,
+        params_hash: u64,
+    ) -> Result<(), &'static str> {
+        let session = self
+            .sessions
+            .get_mut(session_id)
+            .ok_or("SESSION_UNAVAILABLE")?;
+        if !session.actions.contains_key(client_action_id) && session.actions.len() >= MAX_ACTIONS {
+            return Err("LIMIT_EXCEEDED");
+        }
+        session.actions.insert(
+            client_action_id.to_owned(),
+            ActionRecord {
+                ticket,
+                params_hash,
+                status: ActionStatus::Pending,
+                error: None,
+            },
+        );
+        Ok(())
+    }
+
+    // Only updates the record if it is STILL the one this exact call started — i.e. its
+    // ticket still matches. A worker that was itself cut short by a revoke+reauthorize
+    // (so its own ticket no longer matches current) must never be able to overwrite
+    // whatever a brand new action under the new generation (reusing the same
+    // client-chosen id) has since recorded. Silently a no-op otherwise, by design: a
+    // stale worker finishing late has nothing left to report into. `error` is only
+    // meaningful (and only ever read back) when `status` is `Rejected`.
+    pub fn finish_action(
+        &mut self,
+        session_id: &str,
+        client_action_id: &str,
+        ticket: Ticket,
+        status: ActionStatus,
+        error: Option<&'static str>,
+    ) {
+        if let Some(record) = self
+            .sessions
+            .get_mut(session_id)
+            .and_then(|session| session.actions.get_mut(client_action_id))
+            && record.ticket == ticket
+        {
+            record.status = status;
+            record.error = error;
+        }
+    }
+
     pub fn expire(&mut self, now: Instant) {
         for session in self.sessions.values_mut() {
             session.frames.retain(|_, frame| frame.expires > now);
@@ -144,6 +287,7 @@ impl State {
         ticket: Ticket,
         pixels: Arc<[u8]>,
         size: [usize; 2],
+        anchor: Option<[i32; 4]>,
         now: Instant,
     ) -> Result<String, &'static str> {
         if self.ticket(session_id) != Some(ticket) {
@@ -188,19 +332,22 @@ impl State {
                 size,
                 pixels,
                 expires: now + FRAME_TTL,
+                anchor,
             },
         );
         Ok(id)
     }
 
-    pub fn frame(
-        &self,
-        session_id: &str,
-        frame_id: &str,
-        now: Instant,
-    ) -> Option<(Arc<[u8]>, [usize; 2], Instant)> {
+    pub fn frame(&self, session_id: &str, frame_id: &str, now: Instant) -> Option<FrameView> {
         let frame = self.sessions.get(session_id)?.frames.get(frame_id)?;
-        (frame.expires > now).then(|| (Arc::clone(&frame.pixels), frame.size, frame.expires))
+        (frame.expires > now).then(|| {
+            (
+                Arc::clone(&frame.pixels),
+                frame.size,
+                frame.expires,
+                frame.anchor,
+            )
+        })
     }
 
     pub fn release(&mut self, session_id: &str, frame_id: &str) {
@@ -228,6 +375,7 @@ mod tests {
                 ticket,
                 pixels.clone(),
                 [crate::fixture::WIDTH, crate::fixture::HEIGHT],
+                None,
                 now,
             )
             .unwrap();
@@ -243,6 +391,7 @@ mod tests {
                 ticket,
                 pixels.clone(),
                 [crate::fixture::WIDTH, crate::fixture::HEIGHT],
+                None,
                 now
             ),
             Err("CAPTURE_NOT_AUTHORIZED")
@@ -253,6 +402,7 @@ mod tests {
                 new_ticket,
                 pixels.clone(),
                 [crate::fixture::WIDTH, crate::fixture::HEIGHT],
+                None,
                 now,
             )
             .unwrap();
@@ -378,5 +528,129 @@ mod tests {
         state.close(&id);
         assert_eq!(state.ticket(&id), None);
         assert_eq!(state.act_ticket(&id), None);
+    }
+
+    #[test]
+    fn a_fresh_client_action_id_proceeds_and_then_resolves_to_its_recorded_outcome() {
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+        assert!(state.set_act_grant(&id, true));
+        let ticket = state.act_ticket(&id).unwrap();
+
+        assert_eq!(
+            state.action_lookup(&id, "a1", ticket, 42),
+            Some(ActionLookup::Fresh)
+        );
+        state.begin_action(&id, "a1", ticket, 42).unwrap();
+        assert_eq!(
+            state.action_lookup(&id, "a1", ticket, 42),
+            Some(ActionLookup::InFlight),
+            "a second lookup while still Pending must never look Fresh again"
+        );
+
+        state.finish_action(&id, "a1", ticket, ActionStatus::Succeeded, None);
+        assert_eq!(
+            state.action_lookup(&id, "a1", ticket, 42),
+            Some(ActionLookup::Known(ActionStatus::Succeeded, None))
+        );
+        // Repeating the identical id+params must keep returning the cached outcome,
+        // never re-executing.
+        assert_eq!(
+            state.action_lookup(&id, "a1", ticket, 42),
+            Some(ActionLookup::Known(ActionStatus::Succeeded, None))
+        );
+    }
+
+    #[test]
+    fn the_same_client_action_id_with_different_params_is_a_conflict_not_a_replay() {
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+        assert!(state.set_act_grant(&id, true));
+        let ticket = state.act_ticket(&id).unwrap();
+
+        state.begin_action(&id, "a1", ticket, 42).unwrap();
+        state.finish_action(&id, "a1", ticket, ActionStatus::Succeeded, None);
+
+        assert_eq!(
+            state.action_lookup(&id, "a1", ticket, 999),
+            Some(ActionLookup::Conflict),
+            "reusing an id with different parameters must never be treated as the same action"
+        );
+    }
+
+    #[test]
+    fn an_uncertain_outcome_is_never_silently_replayed_or_dropped() {
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+        assert!(state.set_act_grant(&id, true));
+        let ticket = state.act_ticket(&id).unwrap();
+
+        state.begin_action(&id, "a1", ticket, 42).unwrap();
+        state.finish_action(&id, "a1", ticket, ActionStatus::Uncertain, None);
+
+        for _ in 0..5 {
+            assert_eq!(
+                state.action_lookup(&id, "a1", ticket, 42),
+                Some(ActionLookup::Known(ActionStatus::Uncertain, None)),
+                "an uncertain outcome must keep reporting as uncertain, indefinitely — never flip to success, failure, or silently vanish"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_generation_entry_is_invisible_to_the_new_generation_and_can_start_fresh() {
+        // This is the exact requirement: "no permitir que solicitudes antiguas reenviadas
+        // recuperen capacidad de actuación bajo una nueva generación." An id recorded
+        // under an OLD ticket must never be read back once the ticket has moved on —
+        // not as Known, not as InFlight, not as Conflict — it simply doesn't exist from
+        // the new generation's point of view.
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+        assert!(state.set_act_grant(&id, true));
+        let old_ticket = state.act_ticket(&id).unwrap();
+        state.begin_action(&id, "a1", old_ticket, 42).unwrap();
+        state.finish_action(&id, "a1", old_ticket, ActionStatus::Succeeded, None);
+
+        state.set_act_grant(&id, false);
+        assert!(state.set_act_grant(&id, true));
+        let new_ticket = state.act_ticket(&id).unwrap();
+        assert_ne!(old_ticket, new_ticket);
+
+        assert_eq!(
+            state.action_lookup(&id, "a1", new_ticket, 42),
+            Some(ActionLookup::Fresh),
+            "the same id under a brand new generation must be able to start a genuinely new action"
+        );
+
+        // And a worker still holding the OLD ticket that finishes late must never be
+        // able to clobber whatever the new generation has since recorded for that id.
+        state.begin_action(&id, "a1", new_ticket, 42).unwrap();
+        state.finish_action(&id, "a1", old_ticket, ActionStatus::Uncertain, None);
+        assert_eq!(
+            state.action_lookup(&id, "a1", new_ticket, 42),
+            Some(ActionLookup::InFlight),
+            "a late finish from a stale (superseded) ticket must never overwrite the current generation's own record"
+        );
+    }
+
+    #[test]
+    fn the_action_table_is_bounded_per_session() {
+        let mut state = State::default();
+        let id = state.open(Role::Observer).unwrap();
+        assert!(state.set_act_grant(&id, true));
+        let ticket = state.act_ticket(&id).unwrap();
+
+        for i in 0..MAX_ACTIONS {
+            state
+                .begin_action(&id, &format!("a{i}"), ticket, 0)
+                .unwrap();
+        }
+        assert_eq!(
+            state.begin_action(&id, "one-too-many", ticket, 0),
+            Err("LIMIT_EXCEEDED")
+        );
+        // An existing id already accounted for must still be updatable (not itself
+        // blocked by the cap it's already within).
+        state.begin_action(&id, "a0", ticket, 0).unwrap();
     }
 }
