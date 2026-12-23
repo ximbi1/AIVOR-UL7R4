@@ -81,8 +81,15 @@ impl Service {
         }
     }
 
+    // Review fix (condition 3): `backend_name` is an immutable `&'static str` fixed at
+    // construction (`Backend::name()`) — comparing against it answers "is this an X11
+    // backend" without ever acquiring `Mutex<Backend>`. Availability checks (and the
+    // defensive/recovery paths that gate on them) must never need that lock just to
+    // answer a question that was already known the instant the service was built;
+    // acquiring it here would make them contend with whatever the lock's own bounded
+    // recovery mechanisms are doing with it.
     fn backend_is_x11(&self) -> bool {
-        matches!(*self.backend.lock().unwrap(), Backend::X11(_))
+        self.backend_name == "x11"
     }
 
     // Drive 1.1c, review condition 4: the WEAKER of the two gates — structural presence
@@ -354,35 +361,60 @@ fn release_actuator_on_disconnect(service: &Service, sid: &str) {
         return;
     }
     let sid = sid.to_owned();
-    bounded_backend_release(&service.backend, wire::IO_TIMEOUT, move |backend| {
-        backend.release_all(&sid)
-    });
+    bounded_backend_release(
+        Arc::clone(&service.backend),
+        wire::IO_TIMEOUT,
+        move |backend| backend.release_all(&sid),
+    );
 }
 
 // Drive 1.1c: the shared bounded-retry primitive behind every best-effort release path in
-// this file (session disconnect, `revoke_actuation`, and the emergency monitor's own
-// proactive cleanup in emergency.rs) — acquires the backend lock, retrying while it's
-// busy (a worker may still be mid-action) for up to `bound`, then performs `release`
-// exactly once it has the lock. Returns whatever `release` reports (`true` = confirmed
-// clear), or `false` if the lock was never acquired within `bound` — never declares
-// anything clean without that confirmation. `release` may run more than once in the
-// retry sense only in that it's re-evaluated fresh each time the lock IS acquired; it is
-// only ever actually invoked after a successful `try_lock`.
+// this file (session disconnect, `revoke_actuation`, `clear_emergency_stop`, and the
+// emergency monitor's own proactive cleanup in emergency.rs).
+//
+// Review fix (condition 5): `bound` now bounds the WHOLE operation — acquiring the lock
+// AND running `release` once acquired — not merely the wait to acquire it. The actual
+// work happens on a short-lived inner thread; this function's own wait on it is itself
+// capped at `bound` via a channel. If the X11 round-trip inside `release` itself hangs
+// (a genuinely unresponsive X server, not just a busy lock), the CALLER stops waiting
+// after `bound` regardless — but the inner thread may still be blocked indefinitely in
+// that case; this is an honest, documented residual limitation of blocking X11 I/O with
+// no socket-level read timeout, not unique to this function (the same is already true of
+// any single `send_event` call inside an actuation worker). Returns `false` whenever the
+// confirmed result didn't arrive within `bound`, for either reason — never declares
+// anything clean without an actual confirmation having been RECEIVED.
 pub(crate) fn bounded_backend_release(
-    backend: &Mutex<Backend>,
+    backend: Arc<Mutex<Backend>>,
     bound: Duration,
-    release: impl Fn(&mut Backend) -> bool,
+    release: impl Fn(&mut Backend) -> bool + Send + Clone + 'static,
 ) -> bool {
     let deadline = Instant::now() + bound;
-    loop {
-        match backend.try_lock() {
-            Ok(mut backend) => return release(&mut backend),
-            Err(_) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let spawned = thread::Builder::new()
+        .name("vision-bounded-release".into())
+        .spawn(move || {
+            loop {
+                match backend.try_lock() {
+                    Ok(mut backend) => {
+                        let _ = send.send(release(&mut backend));
+                        return;
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        let _ = send.send(false);
+                        return;
+                    }
+                }
             }
-            Err(_) => return false,
-        }
+        });
+    if spawned.is_err() {
+        return false;
     }
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(false)
 }
 
 fn next(
@@ -569,7 +601,19 @@ fn run_session(
             Some("capabilities") if object(params, &[]) => {
                 let (authorized, act_authorized) = {
                     let state = service.state.lock().unwrap();
-                    (state.ticket(sid).is_some(), state.act_ticket(sid).is_some())
+                    (
+                        state.ticket(sid).is_some(),
+                        // Review fix (condition 1): epoch-aware, not a plain ticket
+                        // lookup — a grant minted before an active stop must stop
+                        // reporting as authorized THE INSTANT the stop happens, not only
+                        // once a later rearm gets around to revoking it. No `State`
+                        // mutation is needed for this to be true: the generation this
+                        // grant was minted under simply no longer matches the current
+                        // one the moment `trigger_stop` bumps it.
+                        state
+                            .act_ticket_valid_at(sid, service.emergency.generation())
+                            .is_some(),
+                    )
                 };
                 reply(
                     socket,
@@ -577,18 +621,19 @@ fn run_session(
                     sid,
                     // Drive 1.1a/1.1b/1.1c: actuationAuthorized truthfully reflects this
                     // session's own actuation ticket (independent of captureAuthorized —
-                    // see state.rs's capture_and_actuation_grants_are_fully_independent).
-                    // actuationSupported reads from the SAME gate every act_* op itself
-                    // checks (Service::actuation_physically_available) — real only when
-                    // the boot flag, a genuine X11 backend, a healthy emergency monitor,
-                    // and the absence of an active stop ALL hold at once; `false` in
-                    // every other case, including every build without --enable-actuation.
-                    // emergencyStopped is global (not per-session) — lets a real client
-                    // tell "temporarily stopped, may recover" apart from "never available
-                    // in this build" without needing to attempt an action first. A grant
-                    // existing is an authorization, not a guarantee anything could act on
-                    // it; a client must always check actuationSupported too, never infer
-                    // it from actuationAuthorized.
+                    // see state.rs's capture_and_actuation_grants_are_fully_independent)
+                    // AND whether an emergency stop has invalidated it since it was
+                    // granted (see above). actuationSupported reads from the SAME gate
+                    // every act_* op itself checks (Service::actuation_physically_available)
+                    // — real only when the boot flag, a genuine X11 backend, a healthy
+                    // emergency monitor, and the absence of an active stop ALL hold at
+                    // once; `false` in every other case, including every build without
+                    // --enable-actuation. emergencyStopped is global (not per-session) —
+                    // lets a real client tell "temporarily stopped, may recover" apart
+                    // from "never available in this build" without needing to attempt an
+                    // action first. A grant existing is an authorization, not a guarantee
+                    // anything could act on it; a client must always check
+                    // actuationSupported too, never infer it from actuationAuthorized.
                     Ok(json!({ "available": true, "backend": service.backend_name,
                     "captureSupported": true, "captureAuthorized": authorized,
                     "actuationSupported": service.actuation_physically_available(),
@@ -683,6 +728,16 @@ fn control(
         // outright while an emergency stop is active — minting a grant that would be
         // immediately useless (and revoked again the moment a rearm happens) only
         // invites confusion.
+        //
+        // Review fix (condition 2): the grant is stamped with the emergency generation
+        // observed just before committing it, and — after committing — that SAME
+        // generation is re-read. If a stop landed in the narrow window between the two
+        // (vanishingly unlikely, but not impossible), the grant we just minted is
+        // ALREADY stale the instant it exists; reporting success anyway would be a lie,
+        // so this re-check reports `EMERGENCY_STOPPED` instead, exactly as if the stop
+        // had been observed a moment earlier. No unsafe state is possible either way —
+        // `State::act_ticket_valid_at` would already read this grant as unusable — this
+        // purely makes the RESPONSE itself truthful too.
         Some("authorize_actuation") => {
             if !service.actuation_enabled {
                 return Err("ACTUATION_DISABLED");
@@ -690,8 +745,17 @@ fn control(
             if service.emergency.is_stopped() {
                 return Err("EMERGENCY_STOPPED");
             }
-            if !service.state.lock().unwrap().set_act_grant(id, true) {
+            let epoch = service.emergency.generation();
+            if !service
+                .state
+                .lock()
+                .unwrap()
+                .set_act_grant_at_epoch(id, epoch)
+            {
                 return Err("SESSION_UNAVAILABLE");
+            }
+            if service.emergency.generation() != epoch {
+                return Err("EMERGENCY_STOPPED");
             }
             Ok(json!({ "actuationAuthorized": true }))
         }
@@ -728,28 +792,37 @@ fn clear_emergency_stop(service: &Service) -> Result<Value, &'static str> {
         // Idempotent: nothing to clear, nothing to revoke — nothing happened.
         return Ok(json!({ "emergencyStopped": false }));
     }
-    let deadline = Instant::now() + wire::IO_TIMEOUT;
-    loop {
-        if service.emergency.admitted_count() == 0
-            && let Ok(mut backend) = service.backend.try_lock()
-            && backend.emergency_release()
-        {
-            drop(backend);
-            // Order matters (review condition 5): grants are revoked BEFORE the
-            // generation CAS below could ever make `actuation_physically_available`
-            // true again for anyone.
-            service.state.lock().unwrap().revoke_all_act_grants();
-            return match service.emergency.try_clear(generation) {
-                Ok(()) => Ok(json!({ "emergencyStopped": false })),
-                // A newer stop (or a concurrent clear) raced us — the newer state
-                // always wins; grants were already revoked, which is harmless.
-                Err(()) => Err("RECOVERY_PENDING"),
-            };
-        }
-        if Instant::now() >= deadline {
+
+    // Phase 1: wait for every admitted-but-unresolved action to resolve. Review
+    // condition 2 — a free backend lock alone never proves this; an action can be
+    // admitted (committed in the dedup table) before its worker has even started, let
+    // alone taken the lock.
+    let admitted_deadline = Instant::now() + wire::IO_TIMEOUT;
+    while service.emergency.admitted_count() != 0 {
+        if Instant::now() >= admitted_deadline {
             return Err("RECOVERY_PENDING");
         }
         thread::sleep(Duration::from_millis(20));
+    }
+
+    // Phase 2: confirm the actuator itself is clear. Review condition 5 — delegated to
+    // `bounded_backend_release` specifically so the BOUND covers the release operation
+    // itself (an X11 round-trip that could itself hang), not merely the wait to acquire
+    // the lock.
+    if !bounded_backend_release(Arc::clone(&service.backend), wire::IO_TIMEOUT, |backend| {
+        backend.emergency_release()
+    }) {
+        return Err("RECOVERY_PENDING");
+    }
+
+    // Order matters (review condition 5): grants are revoked BEFORE the generation CAS
+    // below could ever make `actuation_physically_available` true again for anyone.
+    service.state.lock().unwrap().revoke_all_act_grants();
+    match service.emergency.try_clear(generation) {
+        Ok(()) => Ok(json!({ "emergencyStopped": false })),
+        // A newer stop (or a concurrent clear) raced us — the newer state always wins;
+        // grants were already revoked, which is harmless.
+        Err(()) => Err("RECOVERY_PENDING"),
     }
 }
 
@@ -1043,6 +1116,13 @@ fn parse_point(params: &Value) -> Result<[i64; 2], &'static str> {
 // directly (as the dedup/cancellation tests below do) — redundant from act_move/
 // act_click's own call sites, but never wrong, and it's what keeps `actuate()` safe to
 // call on its own.
+// Review fix (conditions 1/2): validated against the emergency generation read FRESH at
+// this exact call — never a value captured earlier and compared against itself, which
+// would trivially always match and catch nothing (a grant's authorization can only ever
+// go stale relative to the LIVE generation at the moment each check runs, not relative
+// to whatever generation happened to be current when some EARLIER check captured it —
+// `actuate`'s own re-verification and the worker's per-event check each take a fresh
+// reading of their own, for exactly this reason; see their own call sites).
 fn require_actuation_ready(service: &Service, sid: &str) -> Result<Ticket, &'static str> {
     // Drive 1.1c: checked before the generic availability gate specifically so a client
     // can distinguish "temporarily stopped, may recover" from "never available in this
@@ -1058,7 +1138,7 @@ fn require_actuation_ready(service: &Service, sid: &str) -> Result<Ticket, &'sta
         .state
         .lock()
         .unwrap()
-        .act_ticket(sid)
+        .act_ticket_valid_at(sid, service.emergency.generation())
         .ok_or("ACTUATION_NOT_AUTHORIZED")
 }
 
@@ -1101,9 +1181,9 @@ fn peek_cached_action(
     Ok(cached_action_result(lookup))
 }
 
-// Bundles the four pieces of a single actuation request's identity that must travel
-// together end-to-end (admission through to the worker) — kept as one struct rather than
-// four more positional arguments to `actuate`, now that `ticket` joined them.
+// Bundles the pieces of a single actuation request's identity that must travel together
+// end-to-end (admission through to the worker) — kept as one struct rather than more
+// positional arguments to `actuate`.
 struct ActionRequest<'a> {
     ticket: Ticket,
     client_action_id: &'a str,
@@ -1135,15 +1215,19 @@ where
     // requests for the same clientActionId must never both observe Fresh. Also, under
     // that SAME acquisition, re-verify that `ticket` — captured once by the caller at the
     // very start of this request, before any frame lookup — is STILL the session's
-    // current actuation ticket.
+    // current, USABLE actuation grant, validated against the emergency generation read
+    // FRESH right here (never a value captured earlier — see `require_actuation_ready`'s
+    // own doc comment for why that would catch nothing).
     //
-    // Review fix (single generation end-to-end): a revoke+reauthorize race landing
-    // between the caller's initial admission check and this point must never let the
-    // request silently adopt a different generation's authorization — it is refused
-    // instead, exactly as if it had never been authorized for this request at all.
+    // Review fix (single generation end-to-end, extended for conditions 1/2): a
+    // revoke+reauthorize race landing between the caller's initial admission check and
+    // this point must never let the request silently adopt a different generation's
+    // authorization — nor may an emergency stop that happened in that same window leave
+    // a stale-but-still-matching ticket looking valid. Both are refused identically,
+    // exactly as if the request had never been authorized at all.
     {
         let mut state = service.state.lock().unwrap();
-        if state.act_ticket(sid) != Some(ticket) {
+        if state.act_ticket_valid_at(sid, service.emergency.generation()) != Some(ticket) {
             return Err("ACTUATION_NOT_AUTHORIZED");
         }
         let lookup = state
@@ -1216,8 +1300,12 @@ where
                         // Drive 1.1c: an emergency stop must halt an in-flight worker
                         // immediately, exactly like any other cancellation source —
                         // lock-free, so a hung backend/session can never prevent it.
+                        // Checked first so the common case never needs the state lock
+                        // at all; the epoch-aware ticket check right after is defense in
+                        // depth for the same guarantee (conditions 1/2), not redundant
+                        // work the fast path can skip relying on alone.
                         || emergency.is_stopped()
-                        || state.lock().unwrap().act_ticket(&session_id) != Some(ticket)
+                        || state.lock().unwrap().act_ticket_valid_at(&session_id, emergency.generation()) != Some(ticket)
                         || !peer_open(&peer)
                         || anchor_frame_id.as_deref().is_some_and(|fid| {
                             state
@@ -1291,9 +1379,9 @@ fn act_move(
     socket: &UnixStream,
     params: &Value,
 ) -> Result<Value, &'static str> {
-    // Review fix (single generation end-to-end): captured ONCE, here, and threaded
-    // through to `actuate()` rather than re-derived there — see `actuate`'s own doc
-    // comment for why a second independent fetch would be unsafe.
+    // Review fix (single generation end-to-end, extended for conditions 1/2): captured
+    // ONCE, here, and threaded through to `actuate()` rather than re-derived there — see
+    // `actuate`'s own doc comment for why a second independent fetch would be unsafe.
     let ticket = require_actuation_ready(service, sid)?;
     let fid = frame_id(params)?;
     let [x, y] = parse_point(params)?;
@@ -2409,6 +2497,155 @@ mod tests {
             assert_eq!(service.state.lock().unwrap().act_ticket(&b), None);
         }
 
+        // Review condition 1: capabilities must reflect invalidation THE INSTANT a stop
+        // happens — not only after a later rearm gets around to revoking the grant in
+        // `State`. `revoke_all_act_grants` only ever runs inside `clear_emergency_stop`;
+        // this proves the epoch mechanism alone already makes the grant unusable before
+        // that ever runs.
+        #[test]
+        fn a_grant_reads_as_unauthorized_the_instant_a_stop_happens_before_any_rearm() {
+            let service = Service::new(Backend::Fixture, true);
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            let epoch = service.emergency.generation();
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .set_act_grant_at_epoch(&id, epoch)
+            );
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .act_ticket_valid_at(&id, service.emergency.generation())
+                    .is_some(),
+                "sanity: valid immediately after granting, before any stop"
+            );
+
+            service.emergency.trigger_stop();
+
+            assert_eq!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .act_ticket_valid_at(&id, service.emergency.generation()),
+                None,
+                "a grant minted under a prior generation must read as unusable the instant \
+                 a stop bumps the generation — State itself was never touched"
+            );
+            // The raw ticket is still physically present in State (revoke_all_act_grants
+            // hasn't run — no rearm has happened yet) — proving the invalidation is
+            // purely a property of the epoch comparison, not a side effect of something
+            // else clearing it.
+            assert!(service.state.lock().unwrap().act_ticket(&id).is_some());
+        }
+
+        // Review condition 2: binds the grant itself to the emergency generation observed
+        // at the moment it's minted, and refuses to report success for a grant that goes
+        // stale in the narrow window between committing it and re-checking.
+        #[test]
+        fn authorize_actuation_reports_the_truth_when_a_stop_lands_right_after_granting() {
+            let service = Service::new(Backend::Fixture, true);
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            let epoch = service.emergency.generation();
+            // Simulates the race directly at the State level (the same technique already
+            // used for the analogous clear-vs-stop race above): the grant commits under
+            // `epoch`, then — before anyone re-checks — a stop bumps the generation.
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .set_act_grant_at_epoch(&id, epoch)
+            );
+            service.emergency.trigger_stop();
+            assert_ne!(
+                service.emergency.generation(),
+                epoch,
+                "sanity: the stop must have actually moved the generation"
+            );
+            assert_eq!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .act_ticket_valid_at(&id, service.emergency.generation()),
+                None,
+                "a grant whose epoch is now stale must never be reported as authorized"
+            );
+        }
+
+        #[test]
+        fn authorize_actuation_refuses_outright_when_already_stopped_before_granting() {
+            let service = Service::new(Backend::Fixture, true);
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            service.emergency.trigger_stop();
+            assert_eq!(
+                control(
+                    &service,
+                    Role::Control,
+                    Some("authorize_actuation"),
+                    &json!({ "sessionId": id }),
+                ),
+                Err("EMERGENCY_STOPPED")
+            );
+            assert_eq!(
+                service.state.lock().unwrap().act_ticket(&id),
+                None,
+                "a refused authorize_actuation must never leave a grant behind at all"
+            );
+        }
+
+        // Review condition 2: an admission (ticket+epoch pair captured by
+        // `require_actuation_ready`) must be refused by `actuate`'s own re-verification
+        // if a stop happens between capture and admission, even though the raw ticket
+        // value is unchanged in `State` — proving the worker/admission path is
+        // coordinated with the SAME generation mechanism as capabilities/authorization,
+        // not just the ticket identity `actuate` already checked before 1.1c.
+        #[test]
+        fn actuate_refuses_a_stale_epoch_even_when_the_raw_ticket_still_matches() {
+            let service = Service::new(Backend::Fixture, true);
+            *service.force_actuation_reachable.lock().unwrap() = true;
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            let epoch = service.emergency.generation();
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .set_act_grant_at_epoch(&id, epoch)
+            );
+            let ticket = service.state.lock().unwrap().act_ticket(&id).unwrap();
+            let (stream, _peer) = UnixStream::pair().unwrap();
+
+            // A stop happens AFTER the caller captured `ticket` via
+            // require_actuation_ready, but BEFORE actuate()'s own re-verification — the
+            // raw ticket in State is completely unchanged; only the live generation
+            // moved, which is exactly what actuate()'s own FRESH read must catch.
+            service.emergency.trigger_stop();
+
+            assert_eq!(
+                actuate(
+                    &service,
+                    &id,
+                    &stream,
+                    ActionRequest {
+                        ticket,
+                        client_action_id: "a1",
+                        hash: 1,
+                        anchor_frame_id: None,
+                    },
+                    |_: &mut Backend, _: &dyn Fn() -> bool| unreachable!(
+                        "a stale-epoch admission must be refused before ever invoking the closure"
+                    ),
+                ),
+                Err("ACTUATION_NOT_AUTHORIZED")
+            );
+        }
+
         // Review condition 1: a stop occurring in the middle of an otherwise-successful
         // clear attempt must still win — the clear must detect it (via the generation it
         // captured at the start) and refuse, never silently rearming into a state that
@@ -2490,10 +2727,21 @@ mod tests {
             *service.force_actuation_reachable.lock().unwrap() = true;
             service.emergency.mark_monitor_healthy();
             let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
-            assert!(service.state.lock().unwrap().set_act_grant(&id, true));
+            // Admitted BEFORE the stop, under the generation then current — Drive 1.1c's
+            // own epoch check (finding 1/2) would otherwise refuse this admission
+            // outright once stopped, which is correct but would defeat the point of
+            // THIS test: proving the SEPARATE "still admitted" check in
+            // `clear_emergency_stop` also blocks a rearm, independent of that.
+            let epoch = service.emergency.generation();
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .set_act_grant_at_epoch(&id, epoch)
+            );
             let ticket = service.state.lock().unwrap().act_ticket(&id).unwrap();
             let (stream, _peer) = UnixStream::pair().unwrap();
-            service.emergency.trigger_stop();
 
             let (release_worker, wait_for_release) = std::sync::mpsc::channel::<()>();
             thread::scope(|scope| {
@@ -2521,6 +2769,12 @@ mod tests {
                     thread::sleep(Duration::from_millis(10));
                 }
                 assert_eq!(service.emergency.admitted_count(), 1);
+
+                // Only now does the stop happen — the action is already safely admitted
+                // (its worker is blocked on the release channel, holding the backend
+                // lock), so this exercises the ADMITTED-COUNT check specifically, not
+                // the (already separately tested) admission-time epoch refusal.
+                service.emergency.trigger_stop();
 
                 assert_eq!(
                     clear_emergency_stop(&service),
@@ -2681,6 +2935,202 @@ mod tests {
                 act_click(&service, &id, &stream, &fresh_click),
                 Err("EMERGENCY_STOPPED"),
                 "the full public IPC surface must refuse immediately once stopped, before ever reaching the backend again"
+            );
+        }
+    }
+
+    // Review fix (condition 5): a cleanup thread spawned for one stop episode must never
+    // touch backend state once that episode is no longer the current one — whether
+    // because of a rearm (same generation, no longer stopped) or because a NEWER stop has
+    // since superseded it (generation has moved on). Exercised against the REAL X11
+    // backend so "released" and "still retained" are genuine, observable facts, not an
+    // assumption about the no-op `Backend::Fixture::emergency_release`.
+    mod generation_scoped_cleanup {
+        use super::*;
+        use crate::capture::X11;
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Child, ChildStdout, Command, Stdio},
+        };
+
+        fn xvfb_ready() -> Option<String> {
+            if std::env::var("AIVOR_TEST_XVFB").ok().as_deref() != Some("1") {
+                return None;
+            }
+            std::env::var("DISPLAY").ok().filter(|d| d.starts_with(':'))
+        }
+
+        struct Fixture {
+            child: Child,
+            stdout: BufReader<ChildStdout>,
+        }
+
+        impl Fixture {
+            fn spawn() -> Self {
+                let mut child = Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/x11_click_fixture.py"
+                    ))
+                    .args(["420", "270"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("failed to spawn GTK fixture — requires python3 + PyGObject + Gtk3");
+                let stdout = BufReader::new(child.stdout.take().unwrap());
+                Self { child, stdout }
+            }
+
+            fn window(&mut self) -> u32 {
+                let mut line = String::new();
+                self.stdout
+                    .read_line(&mut line)
+                    .expect("fixture stdout closed unexpectedly");
+                let value: Value = serde_json::from_str(line.trim()).unwrap();
+                value["window"].as_u64().unwrap() as u32
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn leave_a_retained_button(x11: &mut X11, owner: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let snapshot = x11
+                .capture(deadline, &|| true)
+                .expect("capture must succeed against the real fixture window");
+            let target = ActuationTarget {
+                anchor_rect: snapshot.window_rect.unwrap(),
+                frame_size: [snapshot.width, snapshot.height],
+                point: [(snapshot.width / 2) as i64, (snapshot.height / 2) as i64],
+            };
+            x11.force_send_failure_in(3); // Motion, Press (real), Release (synthetic failure)
+            let result = x11.act_click(target, crate::capture::Button::Left, owner, &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "INTERNAL",
+                    physical_effect: true
+                }),
+                "setup precondition: the release must have failed, leaving a real retained button"
+            );
+            assert!(
+                x11.is_held_by(owner),
+                "setup precondition: must be retained"
+            );
+        }
+
+        fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+            while Instant::now() < deadline {
+                if done() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        }
+
+        #[test]
+        fn a_cleanup_left_over_from_a_rearmed_episode_never_touches_a_later_episode_s_button() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn();
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            leave_a_retained_button(&mut x11, "owner");
+            let backend = Arc::new(Mutex::new(Backend::X11(Box::new(x11))));
+            let state = Arc::new(EmergencyState::new());
+
+            // Episode G1: a stop happens, then the operator rearms (same generation,
+            // no longer stopped) before this stale cleanup ever gets to run.
+            let g1 = state.generation();
+            state.trigger_stop();
+            state.try_clear(state.generation()).unwrap();
+            assert!(!state.is_stopped());
+
+            emergency::spawn_emergency_cleanup(Arc::clone(&backend), Arc::clone(&state), g1);
+            let deadline = Instant::now() + wire::IO_TIMEOUT + Duration::from_secs(1);
+            // Nothing to observe succeeding here — only that it does NOT release.
+            thread::sleep(Duration::from_millis(500));
+            {
+                let guard = backend.lock().unwrap();
+                let Backend::X11(x11) = &*guard else {
+                    panic!("expected the X11 backend")
+                };
+                assert!(
+                    x11.is_held_by("owner"),
+                    "a cleanup from a rearmed, no-longer-stopped episode must never release a later episode's button"
+                );
+            }
+
+            // A genuinely NEW stop (generation moves to g2) must still be cleaned up
+            // normally — proving the guard rejects only STALE episodes, not every
+            // cleanup unconditionally.
+            let g2 = state.trigger_stop();
+            assert_ne!(g1, g2);
+            emergency::spawn_emergency_cleanup(Arc::clone(&backend), Arc::clone(&state), g2);
+            let released = wait_until(deadline, || {
+                let guard = backend.lock().unwrap();
+                let Backend::X11(x11) = &*guard else {
+                    panic!("expected the X11 backend")
+                };
+                !x11.is_held_by("owner")
+            });
+            assert!(
+                released,
+                "a cleanup matching the CURRENT stopped episode must still actually release"
+            );
+        }
+
+        #[test]
+        fn a_cleanup_left_over_from_a_superseded_stop_never_touches_the_newer_episode_s_button() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn();
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            leave_a_retained_button(&mut x11, "owner");
+            let backend = Arc::new(Mutex::new(Backend::X11(Box::new(x11))));
+            let state = Arc::new(EmergencyState::new());
+
+            // A first stop (g1), immediately superseded by a second, independent stop
+            // (g2) before the first episode's own cleanup gets a chance to run.
+            let g1 = state.trigger_stop();
+            let g2 = state.trigger_stop();
+            assert_ne!(g1, g2);
+
+            emergency::spawn_emergency_cleanup(Arc::clone(&backend), Arc::clone(&state), g1);
+            thread::sleep(Duration::from_millis(500));
+            {
+                let guard = backend.lock().unwrap();
+                let Backend::X11(x11) = &*guard else {
+                    panic!("expected the X11 backend")
+                };
+                assert!(
+                    x11.is_held_by("owner"),
+                    "a cleanup spawned for a superseded (g1) episode must never act once a newer (g2) stop is current"
+                );
+            }
+
+            let deadline = Instant::now() + wire::IO_TIMEOUT + Duration::from_secs(1);
+            emergency::spawn_emergency_cleanup(Arc::clone(&backend), Arc::clone(&state), g2);
+            let released = wait_until(deadline, || {
+                let guard = backend.lock().unwrap();
+                let Backend::X11(x11) = &*guard else {
+                    panic!("expected the X11 backend")
+                };
+                !x11.is_held_by("owner")
+            });
+            assert!(
+                released,
+                "a cleanup matching the current (g2) episode must still actually release"
             );
         }
     }

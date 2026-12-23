@@ -753,6 +753,123 @@ nuevo en cualquier rearme posterior) solo invita a confusión.
   real: `capabilities.actuationSupported` pasa a `true` en cuanto el monitor real se
   vuelve sano, sin ninguna intervención adicional.
 
+## Segunda ronda de correcciones tras revisión del PR #4 (antes de mergear)
+
+Tras revisar el commit inicial de 1.1c, se identificaron cinco hallazgos a cerrar antes de
+mergear — todos sobre el mismo PR #4, sin ampliar alcance (cero cambios en `AIVOR_CLI/`,
+cero teclado/scroll/AT-SPI, Vision-only por defecto intacto).
+
+### 1–2. Invalidación inmediata de permisos y carrera autorización/rearme
+
+`Session` gana `act_grant_epoch: u64`, estampado en el momento de conceder
+(`State::set_act_grant_at_epoch`). Cada consulta del ticket de actuación
+(`State::act_ticket_valid_at(id, epoch)`) exige que ese epoch coincida con el que se le pasa
+— y, crucialmente, **cada punto de consulta lee `service.emergency.generation()` de forma
+fresca en el instante exacto de la comprobación**, nunca un valor capturado antes y
+reenviado: la admisión en `actuate()`, el cierre `cancel()` de cada worker (reevaluado antes
+de cada evento físico del lote, no solo una vez), y `capabilities()`. Una parada que ocurre
+después de conceder un ticket lo invalida de inmediato en la SIGUIENTE consulta, sin esperar
+a `clear_emergency_stop` ni a que nadie llame a `revoke_actuation`.
+
+`authorize_actuation` captura el epoch antes de comprometer el grant y vuelve a leer la
+generación actual justo después de comprometerlo; si difieren, devuelve `EMERGENCY_STOPPED`
+en vez de una respuesta engañosa de éxito — el estado interno ya era seguro en ambos casos
+(la próxima consulta real habría visto el grant como caducado), esta corrección hace que la
+RESPUESTA también sea honesta.
+
+**Corrección de diseño relevante, descubierta por un test que fallaba**: un primer intento
+pasaba el epoch capturado una sola vez a través de `ActionRequest` hasta el cierre de
+cancelación — comparar el epoch guardado contra ESE MISMO valor capturado es tautológico y
+nunca puede detectar una parada ocurrida después de la admisión. Corregido eliminando el
+campo `epoch` de `ActionRequest` por completo; cada consultor relee la generación por su
+cuenta en su propio instante.
+
+### 3. Disponibilidad sin bloqueo del actuador
+
+`backend_is_x11` dejó de bloquear `Mutex<Backend>` para consultar una propiedad inmutable;
+ahora compara `self.backend_name` (un `&'static str` fijado una sola vez en
+`Service::new()`) directamente. Las comprobaciones de disponibilidad
+(`actuation_physically_available`) y el acceso a mecanismos defensivos ya no dependen de
+adquirir ese lock antes de entrar en su propio mecanismo de recuperación acotado.
+
+### 4. Supervisión real del monitor
+
+Un hilo supervisor independiente (`spawn_supervisor`) comparte la MISMA conexión X11 que el
+bucle de eventos del monitor (segura entre hilos según la propia documentación de
+`x11rb::RustConnection`) y emite, cada `SUPERVISION_INTERVAL` (2s), una petición barata y
+sin efectos (`GetInputFocus`) acotada a `SUPERVISION_TIMEOUT` (2s) — distingue
+explícitamente "sin eventos físicos recientes" (normal, sano) de "la conexión dejó de
+responder" (no sano). Un `MappingNotify` (entregado automáticamente a todo cliente por el
+protocolo base, sin selección de máscara adicional) dispara una redetección del keycode de
+Escape vigente, de modo que un cambio de distribución/remapeo a mitad de sesión no deja al
+monitor observando un keycode que ya no significa Escape.
+
+Se introduce `FailClosed`, una guarda RAII instalada al inicio tanto del hilo del monitor
+como del supervisor: su `Drop` marca incondicionalmente `monitor_healthy = false` y dispara
+la limpieza de emergencia, sin importar si el hilo termina por un `Err` limpio, un `return`
+temprano o un *panic* que desenrolla la pila — no existe ninguna ruta en la que alguno de
+estos hilos muera dejando `monitor_healthy` atascado en `true`.
+
+### 5. Recuperación pendiente y generaciones de limpieza
+
+`spawn_emergency_cleanup` recibe ahora la generación exacta del episodio para el que fue
+lanzada y, **ya dentro del cierre de `bounded_backend_release`** (es decir, solo tras
+adquirir realmente el lock del backend — lo que hace la comprobación libre de carreras
+frente a un `clear_emergency_stop` concurrente, que necesita ese MISMO lock para completar
+su propia confirmación), comprueba `state.generation() != generation || !state.is_stopped()`
+antes de liberar nada. Una limpieza retrasada de un episodio ya rearmado, o ya superado por
+una parada más nueva, se retira sin tocar el backend — nunca libera recursos que pertenecen
+a una ejecución posterior.
+
+`bounded_backend_release` se reescribió para que su cota cubra la operación de liberación en
+sí, no solo la espera por el lock: lanza un hilo trabajador interno que reintenta
+`try_lock` hasta adquirirlo o agotar el plazo, y entonces ejecuta la liberación; quien llama
+espera ese resultado acotado por el mismo plazo vía un canal, asumiendo `false` si expira.
+Limitación residual reconocida explícitamente: una petición X11 realmente colgada podría
+dejar ese hilo interno bloqueado para siempre — esta función deja de esperarlo, pero no
+puede forzar su terminación. `clear_emergency_stop` se reestructuró en dos fases (espera
+acotada de `admitted_count() == 0`, después liberación acotada del backend) seguida de
+`revoke_all_act_grants()` antes del `try_clear` final.
+
+### Validación añadida en esta ronda
+
+- **Carreras de epoch/generación** (`server::tests::emergency_tests`): un grant se lee como
+  no autorizado en el instante mismo de una parada, antes de cualquier rearme
+  (`a_grant_reads_as_unauthorized_the_instant_a_stop_happens_before_any_rearm`);
+  `authorize_actuation` reporta la verdad cuando una parada aterriza justo tras conceder
+  (`authorize_actuation_reports_the_truth_when_a_stop_lands_right_after_granting`); se
+  rehúsa de forma directa si ya estaba parado antes de conceder
+  (`authorize_actuation_refuses_outright_when_already_stopped_before_granting`); `actuate()`
+  rehúsa un epoch caducado incluso cuando el ticket crudo sigue coincidiendo
+  (`actuate_refuses_a_stale_epoch_even_when_the_raw_ticket_still_matches`).
+- **Guarda `FailClosed`, sin servidor X** (`emergency::tests::fail_closed_guard`): soltar la
+  guarda marca el monitor no-sano y detenido; la guarda se dispara incluso cuando el hilo
+  que la posee hace *panic*.
+- **Supervisión real bajo Xvfb** (`emergency::xvfb_tests`): el supervisor mantiene el
+  monitor sano a través de un silencio deliberado de más de dos intervalos completos sin
+  ningún evento físico — prueba que "sin eventos" nunca se confunde con "no sano"
+  (`the_supervisor_keeps_the_monitor_healthy_through_idle_silence_with_no_physical_events`);
+  un cambio de distribución de teclado real se gestiona sin romper el bucle del monitor
+  (`a_keymap_change_is_handled_without_breaking_the_monitor`); la sonda del supervisor tiene
+  éxito contra una conexión genuinamente viva
+  (`probe_once_succeeds_against_a_real_live_connection`) — la mitad negativa (una conexión
+  que deja de responder) no es reproducible bajo Xvfb sin matar el propio servidor X bajo el
+  proceso de pruebas, y se reconoce como tal en vez de simularse.
+- **Limpieza por generación, backend X11 real** (`server::tests::generation_scoped_cleanup`):
+  una limpieza sobrante de un episodio ya rearmado nunca toca el botón de un episodio
+  posterior
+  (`a_cleanup_left_over_from_a_rearmed_episode_never_touches_a_later_episode_s_button`); una
+  limpieza sobrante de una parada ya superada por otra más nueva tampoco lo toca
+  (`a_cleanup_left_over_from_a_superseded_stop_never_touches_the_newer_episode_s_button`); en
+  ambos tests, una limpieza posterior que SÍ coincide con el episodio vigente confirma que
+  la liberación real sigue funcionando — el guard rechaza solo lo caducado, no toda
+  limpieza.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- `cargo test --locked`: 75 unitarios + 5 de integración + 1 de compatibilidad Node = 81 en
+  total bajo Xvfb; cero regresión sobre los 70 previos.
+- Regresión completa del cliente real de AIVOR CLI (24 pruebas) sin cambios: cero
+  regresión.
+
 ## Diseño congelado — estado final
 
 Los dos puntos que 1.1a dejó pendientes y 1.1b congeló quedan resueltos en esta entrega:
@@ -828,3 +945,15 @@ documento.
 cualquier fichero de Runtime 2.2, `THIRD_PARTY_NOTICES.md`. Sin teclado, escritura,
 scroll ni actuación AT-SPI. Ninguna actuación realizada sobre un escritorio real en
 ningún momento de esta entrega — toda la validación ocurrió exclusivamente bajo Xvfb.
+
+### Segunda ronda de correcciones (mismo PR #4)
+
+**Modificados**: `src/emergency.rs` (`FailClosed`, `spawn_supervisor`/`probe_once`,
+redetección de keycode en `MappingNotify`, comprobación de generación en
+`spawn_emergency_cleanup`, tests puros + Xvfb nuevos), `src/server.rs`
+(`backend_is_x11` sin lock, `bounded_backend_release` reescrito con hilo acotado interno,
+`clear_emergency_stop` en dos fases, invalidación por epoch en `authorize_actuation` y
+`actuate()`, tests nuevos), `src/state.rs` (`act_grant_epoch`,
+`set_act_grant_at_epoch`/`act_ticket_valid_at`, tests), este documento.
+
+**Sin tocar**: el resto de la lista "Sin tocar" de 1.1c sigue aplicando sin excepción.

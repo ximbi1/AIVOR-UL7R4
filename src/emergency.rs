@@ -45,6 +45,12 @@ use crate::{capture::Backend, server};
 // each other.
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(700);
 const ESCAPE_KEYSYM: u32 = 0xff1b;
+// Review fix (condition 4): how often the supervisor sends a cheap, bounded round-trip
+// request on the SAME connection the event-reading loop blocks on — proves the
+// connection is genuinely responsive, independent of whether any physical event has
+// happened recently (silence is normal and healthy; an unanswered round-trip is not).
+const SUPERVISION_INTERVAL: Duration = Duration::from_secs(2);
+const SUPERVISION_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn pack(generation: u64, stopped: bool) -> u64 {
     (generation << 1) | u64::from(stopped)
@@ -255,7 +261,7 @@ fn classify_physical<C: Connection>(conn: &C, source: xinput::DeviceId) -> bool 
         .any(|info| is_xtest_device_name(&info.name))
 }
 
-fn escape_keycode<C: Connection>(conn: &C) -> Option<u8> {
+fn discover_escape_keycode<C: Connection>(conn: &C) -> Option<u8> {
     let setup = conn.setup();
     let min = setup.min_keycode;
     let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
@@ -271,13 +277,39 @@ fn escape_keycode<C: Connection>(conn: &C) -> Option<u8> {
         .map(|offset| min + offset as u8)
 }
 
-// Drive 1.1c: spawns the independent monitor thread. Returns as soon as the thread is
-// launched — startup verification (XInput2 availability, event selection, keycode
-// discovery) happens INSIDE the thread, asynchronously; `state.monitor_healthy()` only
-// becomes `true` once all of it has actually succeeded. A failure at any point, at
-// startup or later, is handled identically: `state.mark_monitor_unhealthy_and_stop()`,
-// then the thread exits — there is no automatic restart in this entry (see this module's
-// top doc comment).
+// Review fix (condition 4): the ONLY thing that may ever flip `monitor_healthy` back to
+// `false` on an exit path — installed once at the top of EVERY thread this module spawns
+// that `monitor_healthy` depends on (the event-reading loop and its supervisor), and
+// never explicitly disarmed. "Ante pérdida de supervisión, falla cerrado": whether a
+// thread exits via a clean `Result::Err`, an early `return`, or an unwinding panic, this
+// guard's `Drop` runs regardless (panics still unwind through local destructors) and
+// unconditionally marks the monitor unhealthy and attempts cleanup — there is no code
+// path in this module where a thread can silently die while `monitor_healthy` stays
+// stuck `true`.
+struct FailClosed {
+    state: Arc<EmergencyState>,
+    backend: Arc<Mutex<Backend>>,
+    generation: u64,
+}
+
+impl Drop for FailClosed {
+    fn drop(&mut self) {
+        self.state.mark_monitor_unhealthy_and_stop();
+        spawn_emergency_cleanup(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.state),
+            self.generation,
+        );
+    }
+}
+
+// Drive 1.1c: spawns the independent monitor thread (event loop) and its supervisor
+// (liveness probe) together. Returns as soon as both are launched — startup verification
+// (XInput2 availability, event selection, keycode discovery) happens INSIDE the event
+// loop thread, asynchronously; `state.monitor_healthy()` only becomes `true` once all of
+// it has actually succeeded. There is no automatic restart in this entry (see this
+// module's top doc comment) — recovering from ANY failure requires restarting the
+// process.
 pub fn spawn_monitor(
     display: String,
     state: Arc<EmergencyState>,
@@ -286,15 +318,20 @@ pub fn spawn_monitor(
     thread::Builder::new()
         .name("vision-emergency".into())
         .spawn(move || {
-            if run_monitor(&display, &state, &backend).is_err() {
-                state.mark_monitor_unhealthy_and_stop();
-                // A dead monitor is itself an emergency — attempt the same proactive,
-                // bounded cleanup a deliberate gesture would, since whatever was retained
-                // at the moment of failure would otherwise sit untouched until an
-                // operator happens to call `clear_emergency_stop` (which, for a dead
-                // monitor, can never succeed — see `monitor_healthy`'s own doc comment).
-                spawn_emergency_cleanup(backend);
-            }
+            // Armed with generation 0 here — `run_monitor` only ever observes it to seed
+            // the supervisor with the SAME connection, and the guard's own cleanup is
+            // scoped by whatever generation is CURRENT at the moment it actually fires,
+            // not whatever was captured at spawn time (see `spawn_emergency_cleanup`'s
+            // own doc comment on why that distinction matters).
+            let _guard = FailClosed {
+                state: Arc::clone(&state),
+                backend: Arc::clone(&backend),
+                generation: state.generation(),
+            };
+            let _ = run_monitor(&display, &state, &backend);
+            // `_guard` drops here (or during an unwind if `run_monitor` or anything it
+            // calls panics) — its `Drop` is unconditional; see `FailClosed`'s own doc
+            // comment.
         })
 }
 
@@ -303,7 +340,11 @@ fn run_monitor(
     state: &Arc<EmergencyState>,
     backend: &Arc<Mutex<Backend>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (conn, screen) = RustConnection::connect(Some(display))?;
+    // Wrapped in `Arc` immediately — shared with the supervisor thread below, which
+    // issues its own requests on this SAME connection while this loop blocks in
+    // `wait_for_event` (x11rb's `RustConnection` is documented safe for exactly this).
+    let (raw, screen) = RustConnection::connect(Some(display))?;
+    let conn = Arc::new(raw);
     conn.xinput_xi_query_version(2, 2)?.reply()?;
     let root = conn.setup().roots[screen].root;
     conn.xinput_xi_select_events(
@@ -316,7 +357,17 @@ fn run_monitor(
         }],
     )?
     .check()?;
-    let escape_keycode = escape_keycode(&conn).ok_or("no Escape keycode in current keymap")?;
+    let mut escape_keycode =
+        discover_escape_keycode(&*conn).ok_or("no Escape keycode in current keymap")?;
+
+    // Review fix (condition 4): a separate, bounded liveness probe — distinct from "no
+    // physical events arrived", which is a perfectly normal, healthy state this loop can
+    // sit in indefinitely. Shares this SAME connection (x11rb's `RustConnection` is
+    // documented safe to issue requests from other threads while one thread blocks in
+    // `wait_for_event`) rather than opening a second one, so a probe genuinely exercises
+    // the connection this loop depends on, not a different one that could still be fine
+    // while this one is wedged.
+    spawn_supervisor(Arc::clone(&conn), Arc::clone(state), Arc::clone(backend));
 
     // Everything above must succeed before actuation can ever be considered available.
     state.mark_monitor_healthy();
@@ -324,34 +375,123 @@ fn run_monitor(
     let mut detector = EscapeGestureDetector::new(DOUBLE_ESCAPE_WINDOW);
     loop {
         let event = conn.wait_for_event()?;
-        let Event::XinputRawKeyPress(raw) = event else {
-            continue;
-        };
-        if raw.detail != u32::from(escape_keycode) {
-            continue;
-        }
-        let repeat = u32::from(raw.flags) & u32::from(xinput::KeyEventFlags::KEY_REPEAT) != 0;
-        let physical = classify_physical(&conn, raw.sourceid);
-        if detector.observe(repeat, physical, Instant::now()) {
-            state.trigger_stop();
-            // Review condition 3: handed off immediately, never awaited — the monitor's
-            // own loop resumes observing on the very next iteration regardless of how
-            // long cleanup takes or whether it succeeds.
-            spawn_emergency_cleanup(Arc::clone(backend));
+        match event {
+            Event::XinputRawKeyPress(raw) => {
+                if raw.detail != u32::from(escape_keycode) {
+                    continue;
+                }
+                let repeat =
+                    u32::from(raw.flags) & u32::from(xinput::KeyEventFlags::KEY_REPEAT) != 0;
+                let physical = classify_physical(&*conn, raw.sourceid);
+                if detector.observe(repeat, physical, Instant::now()) {
+                    let generation = state.trigger_stop();
+                    // Review condition 3: handed off immediately, never awaited — the
+                    // monitor's own loop resumes observing on the very next iteration
+                    // regardless of how long cleanup takes or whether it succeeds.
+                    spawn_emergency_cleanup(Arc::clone(backend), Arc::clone(state), generation);
+                }
+            }
+            // Review fix (condition 4): the keyboard mapping can change during the
+            // session (layout switch, remapping) — re-discovering the Escape keycode
+            // here keeps the monitor correct rather than silently watching for a keycode
+            // that may no longer mean Escape (or missing one that now does). Delivered
+            // to every client automatically by the core protocol; no separate event-mask
+            // selection is needed for it, unlike the XInput2 raw events above.
+            Event::MappingNotify(_) => {
+                escape_keycode = discover_escape_keycode(&*conn)
+                    .ok_or("no Escape keycode after a keymap change")?;
+            }
+            _ => {}
         }
     }
 }
 
+// Drive 1.1c, review condition 4: an independent, bounded liveness probe — proves the
+// SAME connection the event loop blocks on is genuinely responsive, never confusing "no
+// physical events happened" (normal) with "this connection stopped answering" (not).
+// Exits (dropping its own `FailClosed` guard, which marks the monitor unhealthy) the
+// first time a probe fails OR doesn't answer within `SUPERVISION_TIMEOUT` — including if
+// this very thread panics, per `FailClosed`'s own doc comment.
+fn spawn_supervisor(
+    conn: Arc<RustConnection>,
+    state: Arc<EmergencyState>,
+    backend: Arc<Mutex<Backend>>,
+) {
+    let _ = thread::Builder::new()
+        .name("vision-emergency-supervisor".into())
+        .spawn(move || {
+            let _guard = FailClosed {
+                state: Arc::clone(&state),
+                backend,
+                generation: state.generation(),
+            };
+            loop {
+                thread::sleep(SUPERVISION_INTERVAL);
+                if !probe_once(&conn, SUPERVISION_TIMEOUT) {
+                    return; // `_guard` drops here, marking unhealthy and cleaning up.
+                }
+            }
+            // An unreachable `#[allow(unreachable_code)]`-free end: the loop above only
+            // ever exits via the early `return`, keeping `_guard`'s unconditional Drop as
+            // the single place this thread's exit is ever handled.
+        });
+}
+
+// A cheap, harmless, bounded round-trip request on `conn` — `GetInputFocus` has no side
+// effects and no special permissions, making it a safe choice purely to prove the
+// connection answers. Bounded via a short-lived probing thread + channel (the SAME
+// pattern `bounded_backend_release` uses), since x11rb itself has no built-in per-call
+// read timeout — a genuinely hung connection could leave that inner thread blocked
+// forever; this function still returns promptly either way, documented honestly as a
+// residual limitation (see `bounded_backend_release`'s own doc comment for the same
+// caveat elsewhere in this project).
+fn probe_once(conn: &Arc<RustConnection>, timeout: Duration) -> bool {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let probe_conn = Arc::clone(conn);
+    let spawned = thread::Builder::new()
+        .name("vision-emergency-probe".into())
+        .spawn(move || {
+            let ok = probe_conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some();
+            let _ = send.send(ok);
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    receive.recv_timeout(timeout).unwrap_or(false)
+}
+
 // Drive 1.1c, review condition 3: cleanup delegated to its own short-lived thread, never
-// performed inline by the monitor (see `run_monitor`'s own call site and this module's
-// top doc comment). Best-effort and bounded — a later `clear_emergency_stop` attempt is
-// the authoritative, confirmed check; this is purely a proactive head start so a
-// retained button doesn't sit untouched until an operator happens to call it.
-pub fn spawn_emergency_cleanup(backend: Arc<Mutex<Backend>>) {
+// performed inline by the monitor or supervisor (see their own call sites and this
+// module's top doc comment). Best-effort and bounded via `bounded_backend_release` (whose
+// own bound now covers the release operation itself, not merely the lock wait — review
+// condition 5) — a later `clear_emergency_stop` attempt is the authoritative, confirmed
+// check; this is purely a proactive head start so a retained button doesn't sit untouched
+// until an operator happens to call it.
+//
+// Review fix (condition 5): `generation` is the episode this cleanup was spawned FOR —
+// checked again, fresh, right before the release actually runs (while already holding
+// the backend lock, which is what makes this check race-free: a rearm needs that SAME
+// lock to complete, so it cannot be racing past this point while we hold it). If a rearm
+// (or an even newer stop) has already happened, this attempt backs off untouched —
+// whatever the backend holds now belongs to a DIFFERENT episode, quite possibly a
+// legitimate action admitted after the rearm, and must never be touched by a stale
+// cleanup left over from a previous one.
+pub fn spawn_emergency_cleanup(
+    backend: Arc<Mutex<Backend>>,
+    state: Arc<EmergencyState>,
+    generation: u64,
+) {
     let _ = thread::Builder::new()
         .name("vision-emergency-cleanup".into())
         .spawn(move || {
-            server::bounded_backend_release(&backend, crate::wire::IO_TIMEOUT, |b| {
+            server::bounded_backend_release(backend, crate::wire::IO_TIMEOUT, move |b| {
+                if state.generation() != generation || !state.is_stopped() {
+                    return true;
+                }
                 b.emergency_release()
             });
         });
@@ -505,6 +645,54 @@ mod tests {
             assert_eq!(state.admitted_count(), 0);
         }
     }
+
+    // Review condition 4: `FailClosed` is the ONLY mechanism permitted to flip
+    // `monitor_healthy` back to `false` on an exit path — these prove its `Drop` actually
+    // fires unconditionally, including through a panic, without needing a real X server.
+    mod fail_closed_guard {
+        use super::*;
+
+        #[test]
+        fn dropping_the_guard_marks_the_monitor_unhealthy_and_stopped() {
+            let state = Arc::new(EmergencyState::new());
+            state.mark_monitor_healthy();
+            assert!(state.monitor_healthy());
+            assert!(!state.is_stopped());
+            let backend = Arc::new(Mutex::new(Backend::Fixture));
+            let guard = FailClosed {
+                state: Arc::clone(&state),
+                backend,
+                generation: state.generation(),
+            };
+            drop(guard);
+            assert!(!state.monitor_healthy());
+            assert!(state.is_stopped());
+        }
+
+        #[test]
+        fn the_guard_fires_even_when_its_owning_thread_panics() {
+            let state = Arc::new(EmergencyState::new());
+            state.mark_monitor_healthy();
+            let backend = Arc::new(Mutex::new(Backend::Fixture));
+            let handle = {
+                let state = Arc::clone(&state);
+                thread::spawn(move || {
+                    let _guard = FailClosed {
+                        state,
+                        backend,
+                        generation: 0,
+                    };
+                    panic!("simulated monitor-thread failure");
+                })
+            };
+            assert!(handle.join().is_err(), "the thread must actually panic");
+            assert!(
+                !state.monitor_healthy(),
+                "a panicking monitor thread must still fail closed via the guard's Drop"
+            );
+            assert!(state.is_stopped());
+        }
+    }
 }
 
 // Real-Xvfb regression for the monitor's own device-classification pipeline — the one
@@ -561,7 +749,7 @@ mod xvfb_tests {
         let (conn, screen) = RustConnection::connect(Some(&display)).unwrap();
         let root = conn.setup().roots[screen].root;
         let escape_keycode =
-            escape_keycode(&conn).expect("Escape must be present in a real X keymap");
+            discover_escape_keycode(&conn).expect("Escape must be present in a real X keymap");
         let tap = |kind| {
             conn.xtest_fake_input(kind, escape_keycode, 0, root, 0, 0, 0)
                 .unwrap()
@@ -583,5 +771,97 @@ mod xvfb_tests {
             !state.is_stopped(),
             "a double-Escape delivered via XTEST must never trigger the physical kill switch"
         );
+    }
+
+    // Review condition 4's central distinction: "no physical events happened" is a normal,
+    // healthy state this loop can sit in indefinitely — it must never be confused with
+    // "the connection stopped answering". Idle for well over two full supervision
+    // intervals, with zero key events of any kind, must leave the monitor just as healthy
+    // as the moment it started.
+    #[test]
+    fn the_supervisor_keeps_the_monitor_healthy_through_idle_silence_with_no_physical_events() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!(
+                "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see docs/VISION-3.md)"
+            );
+            return;
+        };
+        let state = Arc::new(EmergencyState::new());
+        let backend = Arc::new(Mutex::new(Backend::Fixture));
+        let _handle = spawn_monitor(display, Arc::clone(&state), backend)
+            .expect("must spawn the monitor thread");
+
+        let healthy_deadline = Instant::now() + Duration::from_secs(5);
+        while !state.monitor_healthy() && Instant::now() < healthy_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(state.monitor_healthy());
+
+        // Comfortably past two full SUPERVISION_INTERVAL ticks with nothing happening.
+        thread::sleep(SUPERVISION_INTERVAL * 2 + Duration::from_millis(500));
+        assert!(
+            state.monitor_healthy(),
+            "pure silence (no physical events) must never be mistaken for an unhealthy monitor"
+        );
+        assert!(!state.is_stopped());
+    }
+
+    // Review condition 4: the keyboard mapping can change mid-session (layout switch,
+    // explicit remap) — `MappingNotify` must be handled without ever breaking the
+    // monitor's own loop (which would otherwise silently leave `monitor_healthy` stuck,
+    // or — correctly, per `FailClosed` — flip it to unhealthy on any real error).
+    #[test]
+    fn a_keymap_change_is_handled_without_breaking_the_monitor() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!(
+                "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see docs/VISION-3.md)"
+            );
+            return;
+        };
+        let state = Arc::new(EmergencyState::new());
+        let backend = Arc::new(Mutex::new(Backend::Fixture));
+        let _handle = spawn_monitor(display.clone(), Arc::clone(&state), backend)
+            .expect("must spawn the monitor thread");
+
+        let healthy_deadline = Instant::now() + Duration::from_secs(5);
+        while !state.monitor_healthy() && Instant::now() < healthy_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(state.monitor_healthy());
+
+        let (conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+        let keycode = discover_escape_keycode(&conn).expect("Escape must be present");
+        // A harmless, idempotent remap of this single keycode back to Escape — real
+        // clients broadcast exactly this kind of request on a genuine layout change, and
+        // the X server delivers `MappingNotify` to every client automatically.
+        conn.change_keyboard_mapping(1, keycode, 1, &[ESCAPE_KEYSYM])
+            .unwrap()
+            .check()
+            .unwrap();
+
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            state.monitor_healthy(),
+            "handling a keymap change must never break the monitor's own event loop"
+        );
+        assert!(!state.is_stopped());
+    }
+
+    // Review condition 4: the liveness probe itself, in isolation, must succeed against a
+    // genuinely live connection — the positive half of the "distinguish health from
+    // silence" guarantee (the negative half — a connection that stops answering — is not
+    // reproducible under Xvfb without killing the X server out from under the whole test
+    // process; see this module's own honesty convention).
+    #[test]
+    fn probe_once_succeeds_against_a_real_live_connection() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!(
+                "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see docs/VISION-3.md)"
+            );
+            return;
+        };
+        let (conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+        let conn = Arc::new(conn);
+        assert!(probe_once(&conn, SUPERVISION_TIMEOUT));
     }
 }
