@@ -29,7 +29,7 @@ Sólo la sesión de control puede autorizar o revocar una sesión observadora ex
 
 Ambas responden con `captureAuthorized` en `result`, y son idempotentes mientras la sesión exista. El alcance lo fija el proceso. Se mantiene el backend `fixture` y Vision 3 añade `x11` para una única ventana vinculada por el launcher. El permiso dura hasta revocación, cierre o timeout de la sesión observadora. Cerrar la conexión de control deja vigentes los permisos ya concedidos. Una reconexión del observador crea una sesión nueva sin permiso. Revocar elimina los frames, invalida el permiso en vuelo y descarta los resultados de la generación anterior incluso si se concede uno nuevo. El proceso de servicio reiniciado comienza sin sesiones ni frames.
 
-## Plano de actuación (Drive 1.1a) — permiso independiente, sin capacidad operativa todavía
+## Plano de actuación (Drive 1.1a/1.1b) — permiso independiente, backend implementado pero inalcanzable por IPC
 
 Drive 1.1a añade un **segundo permiso, completamente independiente** del de captura, sobre la misma sesión observadora. Autorizar o revocar uno nunca lee ni escribe el estado del otro — tienen generaciones de ticket separadas en el servicio.
 
@@ -42,7 +42,42 @@ Ambas responden con `actuationAuthorized` en `result`, con la misma idempotencia
 
 **`authorize_actuation` depende además de un interruptor de arranque del propio proceso** (`--enable-actuation`, ausente por defecto — ver `README.md`/`DRIVE-1-1.md`). Sin él, `authorize_actuation` devuelve siempre el error `ACTUATION_DISABLED`, para cualquier sesión, en cualquier momento — un cliente no debe reintentarlo esperando que eventualmente tenga éxito. `revoke_actuation` no depende de este interruptor.
 
-**Distinción normativa, válida mientras no exista ningún backend físico de actuación (Drive 1.1a únicamente):** `actuationAuthorized: true` en `capabilities` (ver más abajo) significa exclusivamente que **esta sesión tiene el permiso concedido** — nunca que exista una capacidad operativa capaz de ejecutar esa autorización. La única señal de capacidad operativa es `actuationSupported`, que permanece `false` en todo momento en Drive 1.1a (no existe ningún backend de actuación física en esta entrega). Un cliente nunca debe interpretar `actuationAuthorized: true` como "puedo enviar una acción física" — debe comprobar siempre `actuationSupported` también. Esta distinción se mantiene en todas las fases futuras: la autorización concedida y la capacidad operativa disponible son, y seguirán siendo, dos preguntas distintas.
+**Distinción normativa, vigente en toda la serie Drive 1.1:** `actuationAuthorized: true` en `capabilities` (ver más abajo) significa exclusivamente que **esta sesión tiene el permiso concedido** — nunca que exista una capacidad operativa capaz de ejecutar esa autorización. La única señal de capacidad operativa es `actuationSupported`, que permanece `false` en todo momento hasta que Drive 1.1c introduzca la parada de emergencia (prerrequisito de seguridad para hacerlo reachable). Un cliente nunca debe interpretar `actuationAuthorized: true` como "puedo enviar una acción física" — debe comprobar siempre `actuationSupported` también.
+
+### Operaciones de actuación (Drive 1.1b) — implementadas, inalcanzables por IPC hasta Drive 1.1c
+
+El backend XTest de clic y movimiento está completamente implementado y validado de forma aislada (`src/capture/x11.rs`, probado directamente contra una ventana GTK real en Xvfb — ver `DRIVE-1-1.md`). **Ninguna de estas operaciones es alcanzable en un build real**: el servicio las refuta incondicionalmente con `ACTUATION_UNSUPPORTED` hasta que Drive 1.1c introduzca la parada de emergencia física — el único prerrequisito de seguridad que falta, no un permiso ni una autorización.
+
+```json
+{"version":1,"id":"a1","op":"act_move","params":{"frameId":"…","x":120,"y":40,"clientActionId":"move-1"}}
+{"version":1,"id":"a2","op":"act_click","params":{"frameId":"…","x":120,"y":40,"button":"left","clientActionId":"click-1"}}
+{"version":1,"id":"a3","op":"act_release_all","params":{}}
+```
+
+- `x`/`y` se expresan en el **mismo espacio de píxeles que el JPEG de `frameId`** (igual que `inspect`), nunca en coordenadas de pantalla. El servicio transforma esas coordenadas a través de la geometría de la ventana capturada en ese `frameId` exacto, y revalida esa geometría (tolerancia cero) justo antes de actuar.
+- `button` admite `"left"`, `"middle"`, `"right"`.
+- `clientActionId` (1–64 caracteres, mismas reglas que `id`) es obligatorio en `act_move`/`act_click` — deduplica por sesión: una vez usado, un `clientActionId` queda reclamado permanentemente durante toda la vida de esa sesión. La misma combinación de id y parámetros nunca se re-ejecuta y devuelve el resultado ya conocido, **incluso tras revocar y volver a autorizar actuación** — una generación nueva nunca convierte un id ya usado de vuelta en una acción "fresca"; el mismo id con parámetros distintos se rechaza (`ACTION_ID_CONFLICT`); un id genuinamente nunca visto en esa sesión sigue ejecutando una acción nueva con normalidad.
+- `act_release_all` requiere `sessionId` (vía el envoltorio IPC estándar) y solo libera lo que esa MISMA sesión causó que quedara retenido — nunca el estado global del backend ni el de otra sesión, incluso si su propio ticket de actuación ha sido revocado. No requiere `clientActionId` ni ticket de actuación vigente — es la única operación de actuación que funciona incondicionalmente, best-effort, incluso sin autorización, pero siempre acotada a los recursos propios de quien la invoca.
+- `act_move` se rechaza con `BUSY` mientras exista cualquier retención propia pendiente de resolver (confirmada o incierta) — mover el puntero con un botón físicamente abajo podría arrastrar lo que ese botón tenga agarrado. Tanto `act_move` como `act_click` revalidan `HELD_INPUT` (botones/modificadores reales) inmediatamente antes de cada evento que podría interferir con entrada del usuario real, no solo una vez al principio.
+- Una sesión que se desconecta mientras conserva un botón retenido no necesita (ni puede) llamar `act_release_all` ella misma — el servicio intenta liberar esos recursos de forma best-effort y acotada en el momento de la desconexión; si no puede completarlo a tiempo, el botón permanece retenido bajo el id de esa sesión hasta que sí pueda, nunca se declara "limpio" sin confirmación.
+- Repetir un `clientActionId` cuyo resultado ya es conocido (éxito, rechazo o incierto) se resuelve siempre desde la tabla de deduplicación, incluso si la referencia visual (`frameId`) original ya expiró o fue liberada — solo una acción genuinamente nueva necesita un `frameId` todavía vigente.
+- Respuesta de éxito: `{}` para las tres. Nunca se reenvía un resultado "éxito" si la operación no se ejecutó realmente.
+
+**Nuevos códigos de error** (acumulados sobre los de Drive 1.1a):
+
+| Código | Motivo |
+|---|---|
+| `ACTUATION_UNSUPPORTED` | No hay backend físico alcanzable — en Drive 1.1b, siempre, en cualquier build real. |
+| `ACTUATION_NOT_AUTHORIZED` | La sesión no tiene un ticket de actuación vigente. |
+| `TARGET_CHANGED` | La geometría de la ventana ya no coincide con la observación referenciada (tolerancia cero). |
+| `TARGET_OCCLUDED` | Otra ventana está actualmente al frente en el punto solicitado — el evento físico nunca se envía. |
+| `TARGET_UNVERIFIABLE` | Una consulta necesaria para determinar la ventana receptora efectiva falló — nunca se trata como "despejado", nunca se envía el evento. |
+| `HELD_INPUT` | Un botón o modificador ya está físicamente retenido por entrada real del usuario; se rehúsa actuar para no interferir con él. |
+| `ACTION_CANCELLED` | La acción se canceló antes de completarse, sin haber llegado a enviar ningún evento físico. |
+| `ACTION_ID_CONFLICT` | El mismo `clientActionId` se reutilizó con parámetros distintos, dentro de la misma sesión. |
+| `ACTION_UNCERTAIN` | La acción se interrumpió después de que pudiera haber tenido efecto físico (incluido un timeout del despachador); su resultado real es desconocido — nunca se reintenta automáticamente, por nadie, y nunca se reporta como el `TIMEOUT` reintentable usado para observaciones. |
+
+Ningún cliente debe reintentar `ACTION_UNCERTAIN` esperando resolverlo — el estado queda así de forma permanente para esa sesión; solo una observación nueva y una decisión explícita (fuera de este protocolo) pueden continuar con seguridad.
 
 ## Operaciones de observación
 
@@ -53,7 +88,7 @@ Ambas responden con `actuationAuthorized` en `result`, con la misma idempotencia
 | Operación | Parámetros | Respuesta en `result` |
 |---|---|---|
 | `health` | `{}` | `available`, `serviceVersion`. |
-| `capabilities` | `{}` | `available`, `backend`, `captureSupported`, `captureAuthorized`, `actuationSupported`, `actuationAuthorized`. `actuationAuthorized` refleja el permiso real de esta sesión (ver sección de actuación arriba); `actuationSupported` es siempre falso en Drive 1.1a — ningún backend físico de actuación existe todavía en esta entrega. |
+| `capabilities` | `{}` | `available`, `backend`, `captureSupported`, `captureAuthorized`, `actuationSupported`, `actuationAuthorized`. `actuationAuthorized` refleja el permiso real de esta sesión (ver sección de actuación arriba); `actuationSupported` es siempre falso hasta Drive 1.1c — el backend XTest ya existe (Drive 1.1b) pero permanece inalcanzable por IPC hasta que exista la parada de emergencia. |
 | `observe` | `{}` | `frameId` opaco, `expiresInMs`, `mime`, `byteLength`, `width`, `height`. Después del JSON, los bytes JPEG. Requiere permiso de esa sesión. |
 | `inspect` | `{"frameId":"…","region":[x,y,width,height]}` | `expiresInMs`, `mime`, `byteLength`, `width`, `height`, seguidos de un JPEG del recorte. Usa coordenadas enteras en píxeles desde la esquina superior izquierda del frame original. La región debe tener área positiva y caber completa. No se crea otro handle ni se renueva el TTL. |
 | `release_frame` | `{"frameId":"…"}` | `{}`. Libera la referencia si pertenece a la conexión. Un ID válido ajeno, vencido, inexistente o ya liberado recibe la misma respuesta sin efecto sobre otras sesiones. |
