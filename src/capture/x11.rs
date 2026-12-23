@@ -58,6 +58,14 @@ pub struct X11 {
     // clear". `owner` is the session id that caused the hold, so release_all can refuse
     // to touch a button it didn't itself cause to be held by a DIFFERENT session.
     held: Option<(Held, String)>,
+    // Test-only seam: when non-zero, counts down with every `send_event` call and
+    // synthesizes a failure (without ever reaching the real X server) on the call where
+    // it hits 1, then disarms itself. Lets tests deterministically fail a SPECIFIC event
+    // in a sequence (e.g. the press or the release of a click, not just "the next send")
+    // while every other event around it still exercises the real connection. Does not
+    // exist in a binary anyone could run.
+    #[cfg(test)]
+    force_send_failure_at: std::cell::Cell<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,6 +127,8 @@ impl X11 {
             damage: None,
             painted: false,
             held: None,
+            #[cfg(test)]
+            force_send_failure_at: std::cell::Cell::new(0),
         };
         let root = backend.geometry()?.root;
         if root != backend.conn.setup().roots[screen].root || !backend.current() {
@@ -525,14 +535,18 @@ impl X11 {
         false
     }
 
-    // Review fix: refuses to press on top of a button a REAL user is already physically
+    // Review fix: refuses to act on top of input a REAL user is already physically
     // holding — XTest has no way to distinguish synthetic from real input at the protocol
-    // level, so the only signal available is the pointer's OWN reported button mask
-    // immediately before we act. If our own bookkeeping (`self.held`) already explains
-    // the mask (we are the one holding it), this is not "foreign" — but by construction
-    // this is only ever called when `self.held` is `None`, so any set bit here can only
-    // be real, external input. A query failure refuses outright (never proceeds blind).
-    fn foreign_button_held(&self, root: u32) -> Result<bool, &'static str> {
+    // level, so the only signal available is the pointer's OWN reported state
+    // immediately before we act. If our own bookkeeping (`self.held`) already explains a
+    // held button (we are the one holding it), this is not "foreign" — but by
+    // construction this is only ever called when `self.held` is `None`, so any relevant
+    // bit set here can only be real, external input. Covers buttons 1-5 and the
+    // modifiers that change click/drag semantics (Shift, Control, Mod1-5) — deliberately
+    // NOT Lock (CapsLock), which is a toggle state commonly left on and not something a
+    // user is transiently "holding" in the sense this guard cares about. A query failure
+    // refuses outright (never proceeds blind).
+    fn foreign_input_held(&self, root: u32) -> Result<bool, &'static str> {
         let mask = u16::from(
             self.conn
                 .query_pointer(root)
@@ -541,12 +555,19 @@ impl X11 {
                 .map_err(|_| "INTERNAL")?
                 .mask,
         );
-        let buttons = u16::from(KeyButMask::BUTTON1)
+        let relevant = u16::from(KeyButMask::SHIFT)
+            | u16::from(KeyButMask::CONTROL)
+            | u16::from(KeyButMask::MOD1)
+            | u16::from(KeyButMask::MOD2)
+            | u16::from(KeyButMask::MOD3)
+            | u16::from(KeyButMask::MOD4)
+            | u16::from(KeyButMask::MOD5)
+            | u16::from(KeyButMask::BUTTON1)
             | u16::from(KeyButMask::BUTTON2)
             | u16::from(KeyButMask::BUTTON3)
             | u16::from(KeyButMask::BUTTON4)
             | u16::from(KeyButMask::BUTTON5);
-        Ok(mask & buttons != 0)
+        Ok(mask & relevant != 0)
     }
 
     fn send_event(
@@ -557,11 +578,40 @@ impl X11 {
         x: i16,
         y: i16,
     ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        {
+            let remaining = self.force_send_failure_at.get();
+            if remaining == 1 {
+                self.force_send_failure_at.set(0);
+                return Err("INTERNAL");
+            } else if remaining > 1 {
+                self.force_send_failure_at.set(remaining - 1);
+            }
+        }
         let cookie = self
             .conn
             .xtest_fake_input(kind, detail, 0, root, x, y, 0)
             .map_err(|_| "INTERNAL")?;
         cookie.check().map_err(|_| "INTERNAL")
+    }
+
+    // Test-only seam (see `force_send_failure_at`'s own doc comment): arms the NEXT `n`th
+    // upcoming `send_event` call to synthetically fail instead of reaching the X server —
+    // e.g. `force_send_failure_in(2)` before an `act_click` call fails that click's press
+    // (the 2nd event it sends, after the leading Motion) while letting the Motion
+    // actually happen for real.
+    #[cfg(test)]
+    pub(crate) fn force_send_failure_in(&self, n: u32) {
+        self.force_send_failure_at.set(n);
+    }
+
+    // Test-only introspection: whether a button is currently retained (Confirmed or
+    // Uncertain) and attributed to `owner` — lets a test in another module (server.rs)
+    // verify retention/release without the production code needing to expose `held`
+    // itself.
+    #[cfg(test)]
+    pub(crate) fn is_held_by(&self, owner: &str) -> bool {
+        matches!(&self.held, Some((_, held_owner)) if held_owner == owner)
     }
 
     fn button_code(button: Button) -> u8 {
@@ -586,10 +636,24 @@ impl X11 {
         target: ActuationTarget,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), ActuationFailure> {
+        if self.held.is_some() {
+            // Review fix: a move while a button is left retained (Confirmed or
+            // Uncertain, resolved or not) must be refused outright — moving the pointer
+            // while a button is physically down could drag whatever that button is
+            // pressed over, an effect this call's own caller never asked for. Nothing
+            // sent yet, safe to reject.
+            return Err("BUSY".into());
+        }
         if cancel() {
             return Err("ACTION_CANCELLED".into());
         }
         let (root, x, y) = self.resolve_target(&target)?;
+        // Review fix: refuse to move the pointer while a real user already has a button
+        // or relevant modifier down — synthesizing motion underneath that could itself
+        // produce an unintended drag.
+        if self.foreign_input_held(root)? {
+            return Err("HELD_INPUT".into());
+        }
         if cancel() {
             return Err("ACTION_CANCELLED".into());
         }
@@ -618,10 +682,10 @@ impl X11 {
             return Err("ACTION_CANCELLED".into());
         }
         let (root, x, y) = self.resolve_target(&target)?;
-        // Review fix: refuse to press on top of a button a real user is already
+        // Review fix: refuse to press on top of input a real user is already
         // physically holding down — our own bookkeeping is `None` here (checked above),
-        // so any held bit on the real pointer can only be external, not ours.
-        if self.foreign_button_held(root)? {
+        // so any relevant bit on the real pointer can only be external, not ours.
+        if self.foreign_input_held(root)? {
             return Err("HELD_INPUT".into());
         }
         if cancel() {
@@ -653,6 +717,23 @@ impl X11 {
                 physical_effect: true,
             })?;
 
+        // Review fix: re-check foreign input immediately before BUTTON_PRESS, not only
+        // before the initial Motion — a real user could press a button or modifier
+        // during the window between the two, and the Motion itself does not retain
+        // anything that would make a stale check here safe to skip.
+        if self
+            .foreign_input_held(root)
+            .map_err(|code| ActuationFailure {
+                code,
+                physical_effect: true,
+            })?
+        {
+            return Err(ActuationFailure {
+                code: "HELD_INPUT",
+                physical_effect: true,
+            });
+        }
+
         if cancel() {
             return Err(ActuationFailure {
                 code: "ACTION_CANCELLED",
@@ -679,18 +760,23 @@ impl X11 {
         // or receiver checks. A pressed-but-unreleased button is strictly worse than a
         // click whose target moved after the press; this is the one event in the whole
         // sequence that must always be attempted regardless of anything else. If it
-        // fails, `held` must NOT be cleared — it stays `Confirmed` (we know a press DID
-        // land, only the release is in doubt) until a later successful release confirms
-        // it, via this method or `release_all`.
+        // fails, `held` must NOT be cleared — it downgrades back to `Uncertain` (consistent
+        // with `release_all`'s own failure handling below): we no longer know for certain
+        // whether the release itself landed, only that a press did at some point, so this
+        // must be treated exactly like any other unconfirmed retention — never silently
+        // left reporting `Confirmed` as if the release attempt had never happened.
         match self.send_event(BUTTON_RELEASE_EVENT, code, root, x, y) {
             Ok(()) => {
                 self.held = None;
                 Ok(())
             }
-            Err(err) => Err(ActuationFailure {
-                code: err,
-                physical_effect: true,
-            }),
+            Err(err) => {
+                self.held = Some((Held::Uncertain(code), owner.to_owned()));
+                Err(ActuationFailure {
+                    code: err,
+                    physical_effect: true,
+                })
+            }
         }
     }
 
@@ -1019,5 +1105,154 @@ mod xvfb_tests {
 
         assert!(x11.release_all("owner-a"));
         assert_eq!(x11.held, None);
+    }
+
+    #[test]
+    fn a_press_send_failure_leaves_the_actuator_uncertain_and_blocks_new_actions() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+            return;
+        };
+        let mut fixture = Fixture::spawn("x11_click_fixture.py", &["420", "270"]);
+        let window = fixture.window();
+        let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+        let snapshot = capture_once(&mut x11);
+        let point = button_center(&snapshot);
+        let target = target_from(&snapshot, point);
+
+        // act_click's own event order is Motion (1st), then Press (2nd) — arming failure
+        // #2 fails the press specifically, while the Motion still really happens.
+        x11.force_send_failure_in(2);
+        let result = x11.act_click(target, Button::Left, "owner-a", &|| false);
+        assert_eq!(
+            result,
+            Err(ActuationFailure {
+                code: "INTERNAL",
+                physical_effect: true,
+            }),
+            "a failed press must be reported with physical_effect: true — its delivery is unconfirmed, never proven false"
+        );
+        assert_eq!(
+            x11.held,
+            Some((Held::Uncertain(1), "owner-a".to_owned())),
+            "a press whose own send/confirm failed must retain Uncertain, never roll back to None"
+        );
+
+        // Review requirement: a pending (Confirmed OR Uncertain) retention must block
+        // every new action until resolved.
+        assert_eq!(
+            x11.act_click(
+                target_from(&snapshot, point),
+                Button::Left,
+                "owner-a",
+                &|| false
+            ),
+            Err(ActuationFailure {
+                code: "BUSY",
+                physical_effect: false,
+            })
+        );
+        assert_eq!(
+            x11.act_move(target_from(&snapshot, point), &|| false),
+            Err(ActuationFailure {
+                code: "BUSY",
+                physical_effect: false,
+            })
+        );
+
+        // Cleanup: the real release attempt here is unforced and genuinely succeeds —
+        // nothing was ever actually pressed on the real server (the synthetic failure
+        // intercepted before reaching it), so this is a true no-op release, not a
+        // physical button coming up.
+        assert!(x11.release_all("owner-a"));
+        assert_eq!(x11.held, None);
+    }
+
+    #[test]
+    fn a_release_send_failure_after_a_confirmed_press_leaves_the_actuator_uncertain() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+            return;
+        };
+        let mut fixture = Fixture::spawn("x11_click_fixture.py", &["420", "270"]);
+        let window = fixture.window();
+        let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+        let snapshot = capture_once(&mut x11);
+        let point = button_center(&snapshot);
+        let target = target_from(&snapshot, point);
+        let (root, _, _) = x11.resolve_target(&target).unwrap();
+
+        // Event order: Motion (1st), Press (2nd, real — a physical press DOES land on
+        // the server), Release (3rd, synthetically failed).
+        x11.force_send_failure_in(3);
+        let result = x11.act_click(target, Button::Left, "owner-a", &|| false);
+        assert_eq!(
+            result,
+            Err(ActuationFailure {
+                code: "INTERNAL",
+                physical_effect: true,
+            })
+        );
+        assert_eq!(
+            x11.held,
+            Some((Held::Uncertain(1), "owner-a".to_owned())),
+            "a release whose own send/confirm failed must downgrade to Uncertain — never stay reported as a confirmed-but-untouched press, and never silently clear to None"
+        );
+        let pressed = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
+        assert_ne!(
+            u16::from(pressed) & u16::from(KeyButMask::BUTTON1),
+            0,
+            "the press genuinely landed on the real X server before the release's own confirmation failed"
+        );
+
+        // A real release_all afterward (no synthetic failure armed anymore) must
+        // actually clear the real, physically-pressed button.
+        assert!(x11.release_all("owner-a"));
+        assert_eq!(x11.held, None);
+        let released = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
+        assert_eq!(u16::from(released) & u16::from(KeyButMask::BUTTON1), 0);
+    }
+
+    #[test]
+    fn act_move_refuses_a_foreign_button_held_by_real_input() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+            return;
+        };
+        let mut fixture = Fixture::spawn("x11_click_fixture.py", &["420", "270"]);
+        let window = fixture.window();
+        let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+        let snapshot = capture_once(&mut x11);
+        let point = button_center(&snapshot);
+        let target = target_from(&snapshot, point);
+        let (root, root_x, root_y) = x11.resolve_target(&target).unwrap();
+
+        // Simulate a REAL user's button, entirely outside this X11 instance's own
+        // bookkeeping — a raw XTest press sent directly against the connection, which is
+        // indistinguishable (by design — XTest has no "this is synthetic" flag at the
+        // protocol level) from genuine physical input.
+        x11.conn
+            .xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, root, root_x, root_y, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+
+        assert_eq!(
+            x11.act_move(target, &|| false),
+            Err(ActuationFailure {
+                code: "HELD_INPUT",
+                physical_effect: false,
+            }),
+            "must refuse to move the pointer while a real button is already down"
+        );
+        assert_eq!(x11.held, None, "nothing of ours was ever touched");
+
+        // Cleanup: release the raw, foreign-simulated press directly (not through
+        // release_all, which only ever touches state WE caused to be held).
+        x11.conn
+            .xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, root, root_x, root_y, 0)
+            .unwrap()
+            .check()
+            .unwrap();
     }
 }

@@ -380,6 +380,27 @@ atascada para siempre por un fallo de arranque.
   verificado contra el servidor X real vía `QueryPointer`;
   `release_all_does_not_touch_a_button_held_by_a_different_session` — una segunda sesión
   no puede liberar (ni alterar) el estado retenido por otra.
+- **Fallos parciales de press/release, deterministas contra el servidor X real**:
+  `a_press_send_failure_leaves_the_actuator_uncertain_and_blocks_new_actions` y
+  `a_release_send_failure_after_a_confirmed_press_leaves_the_actuator_uncertain` —
+  usan un seam de pruebas (`X11::force_send_failure_in`) que falla un evento ESPECÍFICO
+  de la secuencia (sin tocar el servidor en ese envío concreto) mientras los demás
+  eventos de la misma secuencia siguen siendo reales; ambas verifican que `held` queda en
+  `Uncertain` (nunca `None`, nunca `Confirmed` tras un release fallido) y que una nueva
+  acción (`act_click` o `act_move`) es rechazada con `BUSY` mientras esa retención sigue
+  sin resolverse.
+- **Entrada física ajena**: `act_move_refuses_a_foreign_button_held_by_real_input` —
+  simula un botón real (vía `xtest_fake_input` directo, fuera de la contabilidad propia
+  de `X11`) y confirma que `act_move` lo detecta y rehúsa con `HELD_INPUT` sin enviar
+  nada.
+- **Liberación al desconectar una sesión**: en `server.rs`,
+  `release_actuator_on_disconnect_releases_a_button_a_departing_session_left_retained`
+  (deja un botón retenido vía el mismo seam de fallo forzado, simula la desconexión
+  llamando directamente a `release_actuator_on_disconnect`, confirma vía
+  `X11::is_held_by` —introspección solo de pruebas— que quedó liberado) y
+  `release_actuator_on_disconnect_waits_out_a_worker_still_holding_the_backend_lock`
+  (mantiene el lock del backend ocupado en otro hilo durante un intervalo acotado,
+  confirma que la limpieza espera en vez de rendirse al primer intento).
 - **Permisos revocados, generaciones, dedup, timeout, ausencia de acceso público**:
   suite completa en `server.rs` (`act_ops_refuse_physical_availability_by_default...`,
   `act_move_requires_an_active_actuation_ticket`, `revoking_actuation_blocks_further_actions_immediately`,
@@ -404,8 +425,8 @@ atascada para siempre por un fallo de arranque.
   El propio worker de `actuate()` también revalida, antes de cada evento mutante, que el
   frame de origen sigue existiendo (ver cancelación cooperativa, arriba).
 - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
-- `cargo test --locked`: 35 tests unitarios + 5 de integración Vision 1-3 (sin modificar)
-  + 1 de compatibilidad Node — 41 en total.
+- `cargo test --locked`: 40 tests unitarios + 5 de integración Vision 1-3 (sin modificar)
+  + 1 de compatibilidad Node — 46 en total.
 - **Regresión completa de Vision bajo Xvfb**, incluido el cliente real de AIVOR CLI:
   `tests/xvfb_e2e.py --large --cli <checkout>` — las 5 escenas de Vision 3
   (`live`/`absent`/`stalled`/`broken`/downscale grande) más las 24 pruebas reales de
@@ -435,6 +456,74 @@ alcance ni implementar Drive 1.1c/teclado:
    propio deadline y la vigencia del frame de origen antes de cada evento; limpieza
    explícita de la entrada `Pending` si el arranque del hilo o la clonación del socket
    fallan.
+
+## Segunda ronda de correcciones (ciclo de vida: movimiento, desconexión, generación, caché)
+
+Cuatro hallazgos adicionales de una segunda revisión del mismo PR #3, todos corregidos en
+esta misma entrega, sin ampliar el alcance ni implementar Drive 1.1c/teclado:
+
+1. **`act_move` y arrastre involuntario** — `X11::act_move` ahora rechaza con `BUSY` si
+   `held` ya tiene cualquier retención pendiente (Confirmed o Uncertain), por el mismo
+   motivo que bloquea un segundo `act_click`: mover el puntero mientras un botón está
+   físicamente abajo podría arrastrar lo que sea que ese botón tenga agarrado. Además,
+   tanto `act_move` como `act_click` revalidan `foreign_input_held` (ver más abajo) justo
+   antes de cada evento que podría interferir con entrada real — `act_click` lo hace DOS
+   veces: antes del `Motion` inicial y de nuevo, por separado, inmediatamente antes del
+   `ButtonPress`, ya que un usuario real pudo presionar algo en la ventana que medió entre
+   ambos envíos. `foreign_input_held` (renombrada desde `foreign_button_held`) ahora cubre
+   además los modificadores relevantes para la semántica de clic/arrastre (Shift, Control,
+   Mod1-5 vía `QueryPointer`), deliberadamente sin incluir `Lock` (CapsLock es un estado de
+   conmutación, no algo que un usuario esté "sosteniendo" en el sentido que esta guarda
+   intenta cubrir).
+2. **Liberación al desconectarse una sesión** — `session()` ya no se limita a llamar
+   `State::close` al terminar: antes de eso, `release_actuator_on_disconnect` intenta,
+   de forma best-effort pero **acotada** (reintenta adquiriendo el lock del backend hasta
+   `wire::IO_TIMEOUT`, el mismo límite del que ya depende el propio deadline de cualquier
+   worker de actuación — un worker bien comportado habrá soltado el lock mucho antes de
+   que ese límite expire), liberar lo que esa sesión concreta dejó retenido. Nunca declara
+   el actuador limpio sin una confirmación real de `release_all`, y nunca pierde la
+   referencia al propietario: si el backend sigue inalcanzable al agotarse el plazo, el
+   botón simplemente permanece retenido bajo el id de esa sesión — exactamente la misma
+   garantía que `release_all` ya ofrece en cualquier otro punto de llamada. La futura
+   parada de emergencia global (Drive 1.1c) seguirá siendo un mecanismo aparte, no una
+   extensión de este camino de limpieza por sesión.
+3. **Generación única de principio a fin** — antes, `act_move`/`act_click` leían el
+   ticket de actuación vigente una vez (solo para decidir el orden de los errores:
+   "no autorizado" antes que "fallo de fotograma") y `actuate()` volvía a leerlo de forma
+   independiente al admitir la acción — dos lecturas separadas del mismo estado mutable,
+   con una ventana entre ambas donde una revocación seguida de una reautorización podía
+   colar una generación distinta de la que el admisor original vio. Ahora el ticket se
+   captura una sola vez, en el punto de entrada, y viaja explícitamente hasta `actuate()`
+   (parámetro `ticket` de `ActionRequest`), que revalida —bajo el mismo lock que la propia
+   búsqueda de deduplicación— que sigue siendo el ticket vigente de la sesión; si no lo
+   es, la solicitud se rechaza (`ACTUATION_NOT_AUTHORIZED`) en vez de adoptar en
+   silencio la generación nueva.
+4. **Caché de deduplicación bloqueada por validez de fotograma** — `act_move`/`act_click`
+   consultaban primero el fotograma (`frame_anchor`, que exige una referencia vigente) y
+   solo después comprobaban si el `clientActionId` ya tenía un resultado conocido — lo
+   que significaba que repetir el id de una acción YA resuelta (éxito, rechazo o
+   incierto) podía fallar con `FRAME_UNAVAILABLE` si el fotograma original había
+   expirado o sido liberado, en vez de devolver el resultado ya registrado. Corregido:
+   `peek_cached_action` consulta la tabla de deduplicación ANTES de tocar el fotograma;
+   solo una acción genuinamente `Fresh` —que sí necesita construir un `ActuationTarget`
+   nuevo— llega a requerir una referencia vigente.
+
+### Timeout del despachador vs. deadline propio del worker (determinismo de pruebas)
+
+Al escribir las pruebas deterministas de esta ronda se detectó que
+`a_dispatcher_timeout_marks_the_action_uncertain_and_actually_stops_the_worker` era, en
+sí misma, no determinista bajo carga: el despachador espera con `recv_timeout` hasta
+`deadline`, y el propio worker comprueba ese MISMO `deadline` en su cierre `cancel` — dos
+mecanismos independientes compitiendo por notar el mismo instante primero. Bajo
+contención de hilos (varias docenas de tests Xvfb corriendo a la vez), el bucle de sondeo
+del worker (cada 20&nbsp;ms) ocasionalmente notaba el `deadline` antes que el propio
+`recv_timeout` del despachador, haciendo que `actuate()` devolviera el código específico
+del cierre del worker (p. ej. `ACTION_CANCELLED`) en vez del `ACTION_UNCERTAIN` no
+reintentable que un timeout del despachador debe garantizar siempre. Corregido en
+`actuate()`: un resultado que llega por el canal exactamente cuando ya estamos en o más
+allá de `deadline` se trata igual que una expiración genuina de `recv_timeout` — ambos
+casos colapsan al mismo `ACTION_UNCERTAIN` no reintentable, eliminando la ambigüedad
+sin tocar el resto del diseño de cancelación cooperativa.
 
 ## Diseño congelado para PRs futuros (no implementado todavía)
 
