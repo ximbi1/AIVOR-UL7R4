@@ -12,8 +12,8 @@ use x11rb::{
         randr::ConnectionExt as _,
         xproto::{
             AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeWindowAttributesAux,
-            ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MOTION_NOTIFY_EVENT, MapState,
-            VisualClass,
+            ConnectionExt as _, EventMask, ImageFormat, ImageOrder, KeyButMask,
+            MOTION_NOTIFY_EVENT, MapState, VisualClass,
         },
         xtest::ConnectionExt as _,
     },
@@ -49,10 +49,29 @@ pub struct X11 {
     destroyed: bool,
     damage: Option<u32>,
     painted: bool,
-    // The button code THIS process currently has pressed and not yet released, if any.
-    // Never the real user's input — XTest has no way to observe that, and doesn't need
-    // to: this tracks only synthetic presses this struct itself injected.
-    held: Option<u8>,
+    // Review fix: a tri-state, not a bare `Option<u8>` — `Confirmed` only once the
+    // press/release's OWN round-trip (`.check()`) succeeded; `Uncertain` the instant we
+    // decide to send a press (before knowing whether it landed) and again if a release
+    // attempt itself fails to confirm. The actuator is considered "retained" (blocking
+    // new actions, see act_click's own pre-check) for BOTH variants — the whole point is
+    // that an unconfirmed state must never be treated as equivalent to "definitely
+    // clear". `owner` is the session id that caused the hold, so release_all can refuse
+    // to touch a button it didn't itself cause to be held by a DIFFERENT session.
+    held: Option<(Held, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    Confirmed(u8),
+    Uncertain(u8),
+}
+
+impl Held {
+    fn code(self) -> u8 {
+        match self {
+            Held::Confirmed(code) | Held::Uncertain(code) => code,
+        }
+    }
 }
 
 impl X11 {
@@ -410,8 +429,12 @@ impl X11 {
         let window_y = fy * i64::from(height) / frame_h as i64;
         let root_x = i64::from(origin_x) + window_x;
         let root_y = i64::from(origin_y) + window_y;
-        match self.topmost_at(geometry.root, root_x as i32, root_y as i32) {
-            Some(candidate) if self.ancestor_chain(geometry.root).contains(&candidate) => {}
+        // Review fix: a query failure while resolving the effective receiver must never
+        // be silently treated as "nothing covers this point" — that would let a click
+        // through when we genuinely couldn't verify what's actually in front. It is
+        // surfaced as its own, distinct, non-retryable refusal.
+        match self.topmost_at(geometry.root, root_x as i32, root_y as i32)? {
+            Some(candidate) if self.is_window_or_descendant(candidate, geometry.root) => {}
             _ => return Err("TARGET_OCCLUDED"),
         }
         let root_x = i16::try_from(root_x).map_err(|_| "BAD_REQUEST")?;
@@ -419,75 +442,111 @@ impl X11 {
         Ok((geometry.root, root_x, root_y))
     }
 
-    // The direct child of `root` whose mapped rectangle covers (x, y), checked from the
-    // TOPMOST window downward (X11 QueryTree lists children bottom-to-top in stacking
-    // order) — the first viewable match is the window actually in front at that point.
-    // Deliberately does not descend into sub-windows: a covering top-level window (the
-    // occlusion case this exists to catch) is already caught at this level, and most
-    // toolkits (including the GTK fixture these tests use) render an entire client area
-    // without separate X subwindows per widget — there is nothing finer to resolve in
-    // practice for click/move. Documented residual limitation, not assumed away.
-    fn topmost_at(&self, root: u32, x: i32, y: i32) -> Option<u32> {
-        let tree = self.conn.query_tree(root).ok()?.reply().ok()?;
+    // Review fix: a TRUE recursive descent through the full window hierarchy — not just
+    // `root`'s direct children. At each level, candidates are checked from the TOPMOST
+    // window downward (X11 QueryTree lists children bottom-to-top in stacking order);
+    // the first viewable match is the window actually in front at that point there, and
+    // recursion then descends into exactly that match's own children to find the
+    // innermost real receiver (handling reparenting window managers, popups, and nested
+    // subwindows alike). A window's rect is widened by its own border on every side,
+    // since the border is part of what visually/spatially occupies its parent's space.
+    //
+    // Returns `Ok(None)` when nothing covers the point at all, and `Err(_)` — a DISTINCT,
+    // non-silent outcome — when a protocol query needed to determine that failed, so a
+    // caller can never mistake "couldn't verify" for "verified clear".
+    fn topmost_at(&self, window: u32, x: i32, y: i32) -> Result<Option<u32>, &'static str> {
+        let tree = self
+            .conn
+            .query_tree(window)
+            .map_err(|_| "TARGET_UNVERIFIABLE")?
+            .reply()
+            .map_err(|_| "TARGET_UNVERIFIABLE")?;
         for &child in tree.children.iter().rev() {
-            let Some(attrs) = self
+            let attrs = self
                 .conn
                 .get_window_attributes(child)
-                .ok()
-                .and_then(|c| c.reply().ok())
-            else {
-                continue;
-            };
+                .map_err(|_| "TARGET_UNVERIFIABLE")?
+                .reply()
+                .map_err(|_| "TARGET_UNVERIFIABLE")?;
             if attrs.map_state != MapState::VIEWABLE {
                 continue;
             }
-            let Some(geom) = self
+            let geom = self
                 .conn
                 .get_geometry(child)
-                .ok()
-                .and_then(|c| c.reply().ok())
-            else {
-                continue;
-            };
+                .map_err(|_| "TARGET_UNVERIFIABLE")?
+                .reply()
+                .map_err(|_| "TARGET_UNVERIFIABLE")?;
+            let border = i32::from(geom.border_width);
             let (gx, gy, gw, gh) = (
-                i32::from(geom.x),
-                i32::from(geom.y),
-                i32::from(geom.width),
-                i32::from(geom.height),
+                i32::from(geom.x) - border,
+                i32::from(geom.y) - border,
+                i32::from(geom.width) + 2 * border,
+                i32::from(geom.height) + 2 * border,
             );
             if x >= gx && x < gx + gw && y >= gy && y < gy + gh {
-                return Some(child);
+                let relative_x = x - i32::from(geom.x);
+                let relative_y = y - i32::from(geom.y);
+                if let Some(descendant) = self.topmost_at(child, relative_x, relative_y)? {
+                    return Ok(Some(descendant));
+                }
+                return Ok(Some(child));
             }
         }
-        None
+        Ok(None)
     }
 
-    // Our bound client window, and every ancestor up to (and including) `root` — covers
-    // both the common case in these tests (no window manager, `window` is a direct child
-    // of root) and a reparenting window manager (the direct child of root is actually a
-    // decoration frame ABOVE our window). Bounded iteration: a malformed or cyclic tree
-    // can never hang this.
-    fn ancestor_chain(&self, root: u32) -> Vec<u32> {
-        let mut chain = vec![self.window];
-        let mut current = self.window;
+    // Review fix: replaces the previous (backwards) ancestor-walk-from-our-window check,
+    // which could wrongly accept an ancestor of our window as "receiving" even when an
+    // unrelated SIBLING within the same parent was actually in front at that point. This
+    // walks UP from the candidate that `topmost_at` actually found (the true, innermost
+    // receiver) and asks whether it IS our bound window or a descendant of it — the
+    // semantically correct direction: "is what's really receiving this event us, or part
+    // of us". A query failure during the walk is treated as "not a descendant" (refuse) —
+    // already fail-safe, since the caller's only use of this is to gate a refusal.
+    fn is_window_or_descendant(&self, mut candidate: u32, root: u32) -> bool {
         for _ in 0..32 {
-            if current == root {
-                break;
+            if candidate == self.window {
+                return true;
             }
-            let Some(parent) = self
+            if candidate == root {
+                return false;
+            }
+            match self
                 .conn
-                .query_tree(current)
+                .query_tree(candidate)
                 .ok()
                 .and_then(|c| c.reply().ok())
-                .map(|reply| reply.parent)
-                .filter(|&parent| parent != 0)
-            else {
-                break;
-            };
-            current = parent;
-            chain.push(current);
+            {
+                Some(reply) if reply.parent != 0 => candidate = reply.parent,
+                _ => return false,
+            }
         }
-        chain
+        false
+    }
+
+    // Review fix: refuses to press on top of a button a REAL user is already physically
+    // holding — XTest has no way to distinguish synthetic from real input at the protocol
+    // level, so the only signal available is the pointer's OWN reported button mask
+    // immediately before we act. If our own bookkeeping (`self.held`) already explains
+    // the mask (we are the one holding it), this is not "foreign" — but by construction
+    // this is only ever called when `self.held` is `None`, so any set bit here can only
+    // be real, external input. A query failure refuses outright (never proceeds blind).
+    fn foreign_button_held(&self, root: u32) -> Result<bool, &'static str> {
+        let mask = u16::from(
+            self.conn
+                .query_pointer(root)
+                .map_err(|_| "INTERNAL")?
+                .reply()
+                .map_err(|_| "INTERNAL")?
+                .mask,
+        );
+        let buttons = u16::from(KeyButMask::BUTTON1)
+            | u16::from(KeyButMask::BUTTON2)
+            | u16::from(KeyButMask::BUTTON3)
+            | u16::from(KeyButMask::BUTTON4)
+            | u16::from(KeyButMask::BUTTON5);
+        Ok(mask & buttons != 0)
     }
 
     fn send_event(
@@ -545,19 +604,26 @@ impl X11 {
         &mut self,
         target: ActuationTarget,
         button: Button,
+        owner: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), ActuationFailure> {
         if self.held.is_some() {
-            // Never pile a new press on top of one this process hasn't released yet —
-            // this should be unreachable in practice (release always follows press
-            // below, unconditionally), but refusing outright is cheaper and safer than
-            // trusting that invariant blindly from a second call site. Nothing sent yet.
+            // Review fix: this is no longer merely defensive — a button left in
+            // `Uncertain` state (press/release send or confirmation failed) MUST block
+            // every new action until it's resolved, by this or another session. Nothing
+            // sent yet, so safe to reject outright.
             return Err("BUSY".into());
         }
         if cancel() {
             return Err("ACTION_CANCELLED".into());
         }
         let (root, x, y) = self.resolve_target(&target)?;
+        // Review fix: refuse to press on top of a button a real user is already
+        // physically holding down — our own bookkeeping is `None` here (checked above),
+        // so any held bit on the real pointer can only be external, not ours.
+        if self.foreign_button_held(root)? {
+            return Err("HELD_INPUT".into());
+        }
         if cancel() {
             return Err("ACTION_CANCELLED".into());
         }
@@ -594,33 +660,67 @@ impl X11 {
             });
         }
         let code = Self::button_code(button);
-        self.send_event(BUTTON_PRESS_EVENT, code, root, x, y)
-            .map_err(|code| ActuationFailure {
-                code,
+        // Review fix: mark the actuator as (tentatively) retained BEFORE attempting the
+        // press, not after a confirmed success — the moment we call send_event we no
+        // longer know for certain the server didn't receive and act on it, even if the
+        // call itself returns an error (e.g. a confirmation round-trip timeout). Only a
+        // successful round-trip upgrades this to `Confirmed`; any failure here must leave
+        // it `Uncertain` rather than rolling it back to `None`.
+        self.held = Some((Held::Uncertain(code), owner.to_owned()));
+        if let Err(err) = self.send_event(BUTTON_PRESS_EVENT, code, root, x, y) {
+            return Err(ActuationFailure {
+                code: err,
                 physical_effect: true,
-            })?;
-        self.held = Some(code);
+            });
+        }
+        self.held = Some((Held::Confirmed(code), owner.to_owned()));
 
         // Release is unconditional from this point on — never gated by cancel, geometry,
         // or receiver checks. A pressed-but-unreleased button is strictly worse than a
         // click whose target moved after the press; this is the one event in the whole
-        // sequence that must always be attempted regardless of anything else.
-        let release = self.send_event(BUTTON_RELEASE_EVENT, code, root, x, y);
-        self.held = None;
-        release.map_err(|code| ActuationFailure {
-            code,
-            physical_effect: true,
-        })
+        // sequence that must always be attempted regardless of anything else. If it
+        // fails, `held` must NOT be cleared — it stays `Confirmed` (we know a press DID
+        // land, only the release is in doubt) until a later successful release confirms
+        // it, via this method or `release_all`.
+        match self.send_event(BUTTON_RELEASE_EVENT, code, root, x, y) {
+            Ok(()) => {
+                self.held = None;
+                Ok(())
+            }
+            Err(err) => Err(ActuationFailure {
+                code: err,
+                physical_effect: true,
+            }),
+        }
     }
 
-    // Best-effort and unconditional: called on cancellation, error, revocation, or
-    // disconnection, regardless of any of the validity checks above. Uses the cached
-    // `root` (set once at connect() time) rather than a fresh geometry() query, since the
-    // whole point of this path is to still work when the window itself may already be
-    // half-gone.
-    pub fn release_all(&mut self) {
-        if let Some(code) = self.held.take() {
-            let _ = self.send_event(BUTTON_RELEASE_EVENT, code, self.root, 0, 0);
+    // Best-effort, but never silently declares the actuator clean: only clears `held`
+    // when a release is actually sent and its own confirmation round-trip succeeds.
+    // Review fix (session ownership): only releases state this `owner` session itself
+    // caused to be held — a session with no retained button, or one held by a DIFFERENT
+    // session, is a no-op success (never reveals or touches another session's state).
+    // Returns `false` only when it WAS this session's own retained button but release
+    // could not be confirmed — the caller maps that to a non-retryable uncertain result.
+    pub fn release_all(&mut self, owner: &str) -> bool {
+        let Some((held, held_owner)) = &self.held else {
+            return true;
+        };
+        if held_owner != owner {
+            return true;
+        }
+        let code = held.code();
+        // Uses the cached `root` (set once at connect() time) rather than a fresh
+        // geometry() query, since the whole point of this path is to still work when the
+        // window itself may already be half-gone.
+        match self.send_event(BUTTON_RELEASE_EVENT, code, self.root, 0, 0) {
+            Ok(()) => {
+                self.held = None;
+                true
+            }
+            Err(_) => {
+                self.held = Some((Held::Uncertain(code), owner.to_owned()));
+                false
+            }
         }
     }
 }
@@ -660,7 +760,7 @@ mod xvfb_tests {
         process::{Child, ChildStdout, Command, Stdio},
         time::{Duration, Instant},
     };
-    use x11rb::protocol::xproto::{ConfigureWindowAux, KeyButMask};
+    use x11rb::protocol::xproto::ConfigureWindowAux;
 
     fn xvfb_ready() -> Option<String> {
         if std::env::var("AIVOR_TEST_XVFB").ok().as_deref() != Some("1") {
@@ -759,7 +859,7 @@ mod xvfb_tests {
         let point = button_center(&snapshot);
         let target = target_from(&snapshot, point);
 
-        x11.act_click(target, Button::Left, &|| false)
+        x11.act_click(target, Button::Left, "owner-a", &|| false)
             .expect("the click must be accepted against an unoccluded, unchanged target");
 
         let click = fixture.next_line();
@@ -790,7 +890,7 @@ mod xvfb_tests {
         let point = button_center(&snapshot);
         let target = target_from(&snapshot, point);
 
-        x11.act_click(target, Button::Left, &|| false)
+        x11.act_click(target, Button::Left, "owner-a", &|| false)
             .expect("the click must still land correctly through a downscaled frame");
         assert_eq!(fixture.next_line()["clicked"], 1);
     }
@@ -814,7 +914,7 @@ mod xvfb_tests {
         let mut decoy = Fixture::spawn("x11_fixture.py", &["500", "300", "decoy"]);
         let _ = decoy.next_line(); // wait for its own announce — confirms it is mapped
 
-        let result = x11.act_click(target, Button::Left, &|| false);
+        let result = x11.act_click(target, Button::Left, "owner-a", &|| false);
         assert_eq!(
             result,
             Err(ActuationFailure {
@@ -845,7 +945,7 @@ mod xvfb_tests {
             .check()
             .unwrap();
 
-        let result = x11.act_click(target, Button::Left, &|| false);
+        let result = x11.act_click(target, Button::Left, "owner-a", &|| false);
         assert_eq!(
             result,
             Err(ActuationFailure {
@@ -871,7 +971,7 @@ mod xvfb_tests {
 
         x11.send_event(BUTTON_PRESS_EVENT, 1, root, root_x, root_y)
             .unwrap();
-        x11.held = Some(1);
+        x11.held = Some((Held::Confirmed(1), "owner-a".to_owned()));
         let pressed = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
         assert_ne!(
             u16::from(pressed) & u16::from(KeyButMask::BUTTON1),
@@ -879,7 +979,7 @@ mod xvfb_tests {
             "the real X server must show button 1 as physically down after a real press"
         );
 
-        x11.release_all();
+        assert!(x11.release_all("owner-a"));
         assert_eq!(x11.held, None);
         let released = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
         assert_eq!(
@@ -887,5 +987,37 @@ mod xvfb_tests {
             0,
             "release_all must leave no button physically stuck down at the X11 level"
         );
+    }
+
+    #[test]
+    fn release_all_does_not_touch_a_button_held_by_a_different_session() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+            return;
+        };
+        let mut fixture = Fixture::spawn("x11_click_fixture.py", &["420", "270"]);
+        let window = fixture.window();
+        let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+        let snapshot = capture_once(&mut x11);
+        let point = button_center(&snapshot);
+        let target = target_from(&snapshot, point);
+        let (root, root_x, root_y) = x11.resolve_target(&target).unwrap();
+
+        x11.send_event(BUTTON_PRESS_EVENT, 1, root, root_x, root_y)
+            .unwrap();
+        x11.held = Some((Held::Confirmed(1), "owner-a".to_owned()));
+
+        assert!(
+            x11.release_all("owner-b"),
+            "a session releasing resources it never held must see a no-op success, never a failure"
+        );
+        assert_eq!(
+            x11.held,
+            Some((Held::Confirmed(1), "owner-a".to_owned())),
+            "owner-a's retained button must be untouched by owner-b's release_all"
+        );
+
+        assert!(x11.release_all("owner-a"));
+        assert_eq!(x11.held, None);
     }
 }

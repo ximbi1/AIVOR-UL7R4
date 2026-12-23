@@ -113,21 +113,23 @@ impl Backend {
         &mut self,
         target: ActuationTarget,
         button: Button,
+        owner: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), ActuationFailure> {
         match self {
             Self::Fixture => Err("ACTUATION_UNSUPPORTED".into()),
-            Self::X11(backend) => backend.act_click(target, button, cancel),
+            Self::X11(backend) => backend.act_click(target, button, owner, cancel),
         }
     }
 
-    // Best-effort, unconditional: releases whatever THIS process still holds down,
-    // regardless of target validity, geometry, or cancellation — the one actuation
-    // operation that must never itself be refused by any of the checks the others are
-    // built on. A no-op for the fixture backend (it never holds anything).
-    pub fn release_all(&mut self) {
-        if let Self::X11(backend) = self {
-            backend.release_all();
+    // Best-effort, but never silently declares the actuator clean: releases only what
+    // `owner`'s own session caused to be retained, and only reports `true` once a release
+    // is actually confirmed by the server. A no-op (returns `true`) for the fixture
+    // backend (it never holds anything) and for a session that holds nothing of its own.
+    pub fn release_all(&mut self, owner: &str) -> bool {
+        match self {
+            Self::Fixture => true,
+            Self::X11(backend) => backend.release_all(owner),
         }
     }
 }

@@ -56,8 +56,8 @@ El backend XTest de clic y movimiento está completamente implementado y validad
 
 - `x`/`y` se expresan en el **mismo espacio de píxeles que el JPEG de `frameId`** (igual que `inspect`), nunca en coordenadas de pantalla. El servicio transforma esas coordenadas a través de la geometría de la ventana capturada en ese `frameId` exacto, y revalida esa geometría (tolerancia cero) justo antes de actuar.
 - `button` admite `"left"`, `"middle"`, `"right"`.
-- `clientActionId` (1–64 caracteres, mismas reglas que `id`) es obligatorio en `act_move`/`act_click` — deduplica por `(generación de ticket de actuación, clientActionId)`: la misma combinación de id y parámetros dentro de la misma generación nunca se re-ejecuta y devuelve el resultado ya conocido; el mismo id con parámetros distintos se rechaza (`ACTION_ID_CONFLICT`); una generación distinta (tras revocar y volver a autorizar) permite que el mismo id ejecute una acción genuinamente nueva.
-- `act_release_all` no requiere `clientActionId` ni ticket de actuación vigente — es la única operación de actuación que funciona incondicionalmente, best-effort, incluso sin autorización.
+- `clientActionId` (1–64 caracteres, mismas reglas que `id`) es obligatorio en `act_move`/`act_click` — deduplica por sesión: una vez usado, un `clientActionId` queda reclamado permanentemente durante toda la vida de esa sesión. La misma combinación de id y parámetros nunca se re-ejecuta y devuelve el resultado ya conocido, **incluso tras revocar y volver a autorizar actuación** — una generación nueva nunca convierte un id ya usado de vuelta en una acción "fresca"; el mismo id con parámetros distintos se rechaza (`ACTION_ID_CONFLICT`); un id genuinamente nunca visto en esa sesión sigue ejecutando una acción nueva con normalidad.
+- `act_release_all` requiere `sessionId` (vía el envoltorio IPC estándar) y solo libera lo que esa MISMA sesión causó que quedara retenido — nunca el estado global del backend ni el de otra sesión, incluso si su propio ticket de actuación ha sido revocado. No requiere `clientActionId` ni ticket de actuación vigente — es la única operación de actuación que funciona incondicionalmente, best-effort, incluso sin autorización, pero siempre acotada a los recursos propios de quien la invoca.
 - Respuesta de éxito: `{}` para las tres. Nunca se reenvía un resultado "éxito" si la operación no se ejecutó realmente.
 
 **Nuevos códigos de error** (acumulados sobre los de Drive 1.1a):
@@ -68,11 +68,13 @@ El backend XTest de clic y movimiento está completamente implementado y validad
 | `ACTUATION_NOT_AUTHORIZED` | La sesión no tiene un ticket de actuación vigente. |
 | `TARGET_CHANGED` | La geometría de la ventana ya no coincide con la observación referenciada (tolerancia cero). |
 | `TARGET_OCCLUDED` | Otra ventana está actualmente al frente en el punto solicitado — el evento físico nunca se envía. |
+| `TARGET_UNVERIFIABLE` | Una consulta necesaria para determinar la ventana receptora efectiva falló — nunca se trata como "despejado", nunca se envía el evento. |
+| `HELD_INPUT` | Un botón o modificador ya está físicamente retenido por entrada real del usuario; se rehúsa actuar para no interferir con él. |
 | `ACTION_CANCELLED` | La acción se canceló antes de completarse, sin haber llegado a enviar ningún evento físico. |
-| `ACTION_ID_CONFLICT` | El mismo `clientActionId` se reutilizó con parámetros distintos, dentro de la misma generación. |
-| `ACTION_UNCERTAIN` | La acción se interrumpió después de que pudiera haber tenido efecto físico; su resultado real es desconocido — nunca se reintenta automáticamente, por nadie. |
+| `ACTION_ID_CONFLICT` | El mismo `clientActionId` se reutilizó con parámetros distintos, dentro de la misma sesión. |
+| `ACTION_UNCERTAIN` | La acción se interrumpió después de que pudiera haber tenido efecto físico (incluido un timeout del despachador); su resultado real es desconocido — nunca se reintenta automáticamente, por nadie, y nunca se reporta como el `TIMEOUT` reintentable usado para observaciones. |
 
-Ningún cliente debe reintentar `ACTION_UNCERTAIN` esperando resolverlo — el estado queda así de forma permanente para esa generación; solo una observación nueva y una decisión explícita (fuera de este protocolo) pueden continuar con seguridad.
+Ningún cliente debe reintentar `ACTION_UNCERTAIN` esperando resolverlo — el estado queda así de forma permanente para esa sesión; solo una observación nueva y una decisión explícita (fuera de este protocolo) pueden continuar con seguridad.
 
 ## Operaciones de observación
 

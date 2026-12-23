@@ -379,6 +379,19 @@ fn failure(id: &Value, session_id: Option<&str>, code: &str) -> Value {
             "Another window is currently in front at the requested point.",
             false,
         ),
+        // Review fix: a query needed to determine the effective receiving window failed —
+        // distinct from TARGET_OCCLUDED (which means we DID determine it, and it wasn't
+        // ours). Never silently treated as "clear to proceed".
+        "TARGET_UNVERIFIABLE" => (
+            "The effective receiving window could not be determined.",
+            false,
+        ),
+        // Review fix: refuses to press a button a real user already has physically down,
+        // detected via the pointer's own reported state immediately before acting.
+        "HELD_INPUT" => (
+            "A button or modifier is already held by real input; refusing to act.",
+            false,
+        ),
         "ACTION_CANCELLED" => ("The action was cancelled before completing.", false),
         "ACTION_ID_CONFLICT" => (
             "This clientActionId was already used with different parameters.",
@@ -500,7 +513,7 @@ fn run_session(
                 reply(socket, &id, sid, result)?;
             }
             Some("act_release_all") if object(params, &[]) => {
-                let result = act_release_all(service);
+                let result = act_release_all(service, sid);
                 reply(socket, &id, sid, result)?;
             }
             _ => reply(socket, &id, sid, Err("BAD_REQUEST"))?,
@@ -869,6 +882,7 @@ fn actuate<F>(
     socket: &UnixStream,
     client_action_id: &str,
     hash: u64,
+    anchor_frame_id: Option<&str>,
     run: F,
 ) -> Result<Value, &'static str>
 where
@@ -880,9 +894,9 @@ where
     // requests for the same clientActionId must never both observe Fresh.
     {
         let mut state = service.state.lock().unwrap();
-        match state.action_lookup(sid, client_action_id, ticket, hash) {
+        match state.action_lookup(sid, client_action_id, hash) {
             Some(ActionLookup::Fresh) => {
-                state.begin_action(sid, client_action_id, ticket, hash)?;
+                state.begin_action(sid, client_action_id, hash)?;
             }
             Some(ActionLookup::InFlight) => return Err("BUSY"),
             Some(ActionLookup::Conflict) => return Err("ACTION_ID_CONFLICT"),
@@ -899,18 +913,39 @@ where
     }
 
     let deadline = Instant::now() + wire::IO_TIMEOUT - Duration::from_millis(150);
-    let peer = socket.try_clone().map_err(|_| "INTERNAL")?;
+
+    // Review fix: from here on, ANY early return must still resolve the Pending entry
+    // just recorded above — leaving it stuck forever would make every future lookup of
+    // this id report InFlight, permanently. Both of the next two steps can fail before
+    // any physical event could possibly have been attempted, so Rejected is always the
+    // correct, safe classification for either.
+    let peer = match socket.try_clone() {
+        Ok(peer) => peer,
+        Err(_) => {
+            service.state.lock().unwrap().finish_action(
+                sid,
+                client_action_id,
+                ActionStatus::Rejected,
+                Some("INTERNAL"),
+            );
+            return Err("INTERNAL");
+        }
+    };
+
     let backend = Arc::clone(&service.backend);
     let state = Arc::clone(&service.state);
     let session_id = sid.to_owned();
+    let anchor_frame_id = anchor_frame_id.map(str::to_owned);
     // Review requirement: a timeout must signal EFFECTIVE cancellation to the worker,
     // not merely abandon the wait — the channel disconnecting tells the worker nothing
     // (it never observes that). This flag is the explicit signal; the worker checks it,
-    // alongside the ticket and the peer, before every individual physical event.
+    // alongside its OWN independent deadline check, the ticket, the peer, and (when this
+    // action is anchored to one) that the originating frame is still live, before every
+    // individual physical event.
     let cancel_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancel_requested = Arc::clone(&cancel_requested);
     let (send, receive) = std::sync::mpsc::sync_channel(1);
-    thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("vision-actuate".into())
         .spawn(move || {
             let run_inner = || {
@@ -920,14 +955,30 @@ where
                 })?;
                 let cancel = || {
                     worker_cancel_requested.load(Ordering::Acquire)
+                        || Instant::now() >= deadline
                         || state.lock().unwrap().act_ticket(&session_id) != Some(ticket)
                         || !peer_open(&peer)
+                        || anchor_frame_id.as_deref().is_some_and(|fid| {
+                            state
+                                .lock()
+                                .unwrap()
+                                .frame(&session_id, fid, Instant::now())
+                                .is_none()
+                        })
                 };
                 run(&mut backend, &cancel)
             };
             let _ = send.send(run_inner());
-        })
-        .map_err(|_| "INTERNAL")?;
+        });
+    if spawned.is_err() {
+        service.state.lock().unwrap().finish_action(
+            sid,
+            client_action_id,
+            ActionStatus::Rejected,
+            Some("INTERNAL"),
+        );
+        return Err("INTERNAL");
+    }
 
     let outcome = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(outcome) => outcome,
@@ -936,14 +987,16 @@ where
             // The worker is still running and will stop at its next per-event check —
             // its eventual outcome is genuinely unknown from here, so this action's
             // recorded status must be Uncertain, never silently "cancelled cleanly".
+            // Review fix: the error returned to the client must itself be the
+            // non-retryable ACTION_UNCERTAIN, never TIMEOUT (defined elsewhere as
+            // retryable — exactly wrong for an action whose physical effect is unknown).
             service.state.lock().unwrap().finish_action(
                 sid,
                 client_action_id,
-                ticket,
                 ActionStatus::Uncertain,
                 None,
             );
-            return Err("TIMEOUT");
+            return Err("ACTION_UNCERTAIN");
         }
     };
 
@@ -956,7 +1009,7 @@ where
         .state
         .lock()
         .unwrap()
-        .finish_action(sid, client_action_id, ticket, status, error);
+        .finish_action(sid, client_action_id, status, error);
 
     match outcome {
         Ok(()) => Ok(json!({})),
@@ -988,6 +1041,7 @@ fn act_move(
         socket,
         client_action_id,
         hash,
+        Some(fid),
         move |backend, cancel| backend.act_move(target, cancel),
     )
 }
@@ -1011,13 +1065,15 @@ fn act_click(
         frame_size,
         point: [x, y],
     };
+    let owner = sid.to_owned();
     actuate(
         service,
         sid,
         socket,
         client_action_id,
         hash,
-        move |backend, cancel| backend.act_click(target, button, cancel),
+        Some(fid),
+        move |backend, cancel| backend.act_click(target, button, &owner, cancel),
     )
 }
 
@@ -1026,12 +1082,19 @@ fn act_click(
 // exactly like `backend.release_all()` itself (see capture/mod.rs's doc comment). Still
 // behind the same physical-availability gate: there is nothing to release defensively on
 // a service where nothing could ever have been pressed through IPC in the first place.
-fn act_release_all(service: &Service) -> Result<Value, &'static str> {
+//
+// Review fix: scoped to the CALLING session's own resources only — a session can never
+// release (or even learn about) anything another session is responsible for. If nothing
+// is held, or whatever is held belongs to a different session, this is a safe no-op
+// success, never an error and never a side channel revealing another session's state.
+fn act_release_all(service: &Service, sid: &str) -> Result<Value, &'static str> {
     if !service.actuation_physically_available() {
         return Err("ACTUATION_UNSUPPORTED");
     }
     let mut backend = service.backend.try_lock().map_err(|_| "BUSY")?;
-    backend.release_all();
+    if !backend.release_all(sid) {
+        return Err("ACTION_UNCERTAIN");
+    }
     Ok(json!({}))
 }
 
@@ -1403,7 +1466,7 @@ mod tests {
             act_click(&service, &id, &stream, &click_params),
             Err("ACTUATION_UNSUPPORTED")
         );
-        assert_eq!(act_release_all(&service), Err("ACTUATION_UNSUPPORTED"));
+        assert_eq!(act_release_all(&service, &id), Err("ACTUATION_UNSUPPORTED"));
     }
 
     #[test]
@@ -1487,7 +1550,11 @@ mod tests {
     }
 
     #[test]
-    fn dedup_prevents_re_execution_within_a_generation_but_allows_it_fresh_after_reauthorization() {
+    fn dedup_prevents_re_execution_within_a_generation_and_rejects_replay_after_reauthorization() {
+        // Review fix: a clientActionId is claimed PERMANENTLY for a session's lifetime —
+        // revoking and reauthorizing actuation must never turn an old request back into a
+        // replayable "fresh" one. This is the corrected behavior replacing the previous
+        // (insecure) test of the same scenario.
         let service = Service::new(Backend::Fixture, true);
         let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
         *service.force_actuation_reachable.lock().unwrap() = true;
@@ -1503,7 +1570,15 @@ mod tests {
         };
 
         assert_eq!(
-            actuate(&service, &id, &stream, "a1", 42, run(Arc::clone(&calls))),
+            actuate(
+                &service,
+                &id,
+                &stream,
+                "a1",
+                42,
+                None,
+                run(Arc::clone(&calls))
+            ),
             Ok(json!({}))
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1511,7 +1586,15 @@ mod tests {
         // The identical id, same parameters hash, same generation: must return the
         // cached result without invoking the closure a second time.
         assert_eq!(
-            actuate(&service, &id, &stream, "a1", 42, run(Arc::clone(&calls))),
+            actuate(
+                &service,
+                &id,
+                &stream,
+                "a1",
+                42,
+                None,
+                run(Arc::clone(&calls))
+            ),
             Ok(json!({}))
         );
         assert_eq!(
@@ -1520,19 +1603,30 @@ mod tests {
             "a repeated clientActionId must never re-execute"
         );
 
-        // Revoke + reauthorize: a brand new generation.
+        // Revoke + reauthorize: a brand new generation. The exact same client-chosen id
+        // must NOT be treated as fresh — it must still resolve to its original recorded
+        // outcome, and the closure must never be invoked again.
         assert!(service.state.lock().unwrap().set_act_grant(&id, false));
         assert!(service.state.lock().unwrap().set_act_grant(&id, true));
 
-        // The exact same client-chosen id can now start a genuinely new action.
         assert_eq!(
-            actuate(&service, &id, &stream, "a1", 42, run(Arc::clone(&calls))),
+            actuate(
+                &service,
+                &id,
+                &stream,
+                "a1",
+                42,
+                None,
+                |_: &mut Backend, _: &dyn Fn() -> bool| unreachable!(
+                    "reauthorization must never turn a previously-used clientActionId back into a replayable one"
+                ),
+            ),
             Ok(json!({}))
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            2,
-            "a new generation must allow the same client-chosen id to execute again"
+            1,
+            "a reused clientActionId must never re-execute, even across a brand new authorization generation"
         );
     }
 
@@ -1544,25 +1638,34 @@ mod tests {
         let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
         *service.force_actuation_reachable.lock().unwrap() = true;
         assert!(service.state.lock().unwrap().set_act_grant(&id, true));
-        let ticket = service.state.lock().unwrap().act_ticket(&id).unwrap();
         let (stream, _peer) = UnixStream::pair().unwrap();
 
         let worker_saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_cancel_for_worker = Arc::clone(&worker_saw_cancel);
         let started = Instant::now();
-        let result = actuate(&service, &id, &stream, "a1", 7, move |_backend, cancel| {
-            while !cancel() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            saw_cancel_for_worker.store(true, Ordering::SeqCst);
-            Err(ActuationFailure {
-                code: "ACTION_CANCELLED",
-                physical_effect: false,
-            })
-        });
+        let result = actuate(
+            &service,
+            &id,
+            &stream,
+            "a1",
+            7,
+            None,
+            move |_backend, cancel| {
+                while !cancel() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                saw_cancel_for_worker.store(true, Ordering::SeqCst);
+                Err(ActuationFailure {
+                    code: "ACTION_CANCELLED",
+                    physical_effect: false,
+                })
+            },
+        );
         let elapsed = started.elapsed();
 
-        assert_eq!(result, Err("TIMEOUT"));
+        // Review fix: a timed-out actuation must report a non-retryable
+        // ACTION_UNCERTAIN, never the (retryable, observation-only) TIMEOUT code.
+        assert_eq!(result, Err("ACTION_UNCERTAIN"));
         assert!(
             elapsed < wire::IO_TIMEOUT,
             "the dispatcher must give up at its own deadline, not wait out the worker: took {elapsed:?}"
@@ -1578,11 +1681,7 @@ mod tests {
         );
 
         assert_eq!(
-            service
-                .state
-                .lock()
-                .unwrap()
-                .action_lookup(&id, "a1", ticket, 7),
+            service.state.lock().unwrap().action_lookup(&id, "a1", 7),
             Some(ActionLookup::Known(ActionStatus::Uncertain, None)),
             "a timed-out action's outcome is genuinely unknown — never recorded as succeeded, cleanly rejected, or silently dropped"
         );
@@ -1603,7 +1702,7 @@ mod tests {
             })
         };
         assert_eq!(
-            actuate(&service, &id, &stream, "a1", 1, reject),
+            actuate(&service, &id, &stream, "a1", 1, None, reject),
             Err("TARGET_OCCLUDED")
         );
         // Replaying the same id+params must report the SAME specific reason, not a
@@ -1617,6 +1716,7 @@ mod tests {
                 &stream,
                 "a1",
                 1,
+                None,
                 |_: &mut Backend, _: &dyn Fn() -> bool| unreachable!(
                     "a Known(Rejected) lookup must short-circuit before ever calling this"
                 ),
@@ -1640,7 +1740,7 @@ mod tests {
             })
         };
         assert_eq!(
-            actuate(&service, &id, &stream, "a1", 1, uncertain),
+            actuate(&service, &id, &stream, "a1", 1, None, uncertain),
             Err("ACTION_UNCERTAIN")
         );
         assert_eq!(
@@ -1650,6 +1750,7 @@ mod tests {
                 &stream,
                 "a1",
                 1,
+                None,
                 |_: &mut Backend, _: &dyn Fn() -> bool| unreachable!(
                     "an uncertain outcome must never be retried automatically"
                 ),
@@ -1672,7 +1773,7 @@ mod tests {
         let (stream, _peer) = UnixStream::pair().unwrap();
 
         assert_eq!(
-            actuate(&service, &id, &stream, "shared-id", 1, |_, _| Ok(())),
+            actuate(&service, &id, &stream, "shared-id", 1, None, |_, _| Ok(())),
             Ok(json!({}))
         );
         assert_eq!(
@@ -1682,6 +1783,7 @@ mod tests {
                 &stream,
                 "shared-id",
                 2,
+                None,
                 |_: &mut Backend, _: &dyn Fn() -> bool| unreachable!(
                     "a conflicting id+params pair must be refused before invoking the closure"
                 ),
@@ -1698,10 +1800,13 @@ mod tests {
         // one gate nothing in this codebase can turn on. With the test-only override
         // flipped on, it must succeed with no grant at all.
         let service = Service::new(Backend::Fixture, true);
-        assert_eq!(act_release_all(&service), Err("ACTUATION_UNSUPPORTED"));
+        assert_eq!(
+            act_release_all(&service, "no-session"),
+            Err("ACTUATION_UNSUPPORTED")
+        );
         *service.force_actuation_reachable.lock().unwrap() = true;
         // No session, no grant of any kind — release_all still runs (a no-op on the
         // fixture backend, which never holds anything).
-        assert_eq!(act_release_all(&service), Ok(json!({})));
+        assert_eq!(act_release_all(&service, "no-session"), Ok(json!({})));
     }
 }

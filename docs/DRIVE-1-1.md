@@ -207,14 +207,29 @@ de la captura, y **antes de enviar cualquier evento físico** se revalida:
    posición o tamaño, por mínima que sea, es `TARGET_CHANGED`.
 3. **Ventana receptora efectiva**: no basta con que la ventana vinculada exista con la
    geometría correcta — hay que probar que ES la ventana que de verdad recibiría el
-   evento en ese punto exacto, ahora mismo. Se resuelve recorriendo `QueryTree` del root
-   de arriba hacia abajo (orden de stacking, el *último* hijo listado es el más alto),
-   encontrando el primer hijo mapeado cuyo rectángulo cubre el punto, y comprobando que
-   la ventana vinculada es ese hijo o un descendiente suyo (se camina hacia arriba desde
-   la ventana vinculada vía `QueryTree.parent` hasta encontrar ese hijo o el root). Esto
-   nunca mueve el puntero real para comprobarlo — es puramente geométrico. Una ventana
-   distinta cubriendo el punto (el escenario de oclusión) da `TARGET_OCCLUDED`, sin
-   enviar ningún evento.
+   evento en ese punto exacto, ahora mismo.
+   Se resuelve en dos pasos, corregidos tras revisión (la versión original de 1.1b solo
+   miraba los hijos directos del root y comprobaba la dirección equivocada):
+   - `topmost_at` desciende RECURSIVAMENTE por la jerarquía completa: en cada nivel,
+     recorre `QueryTree` de arriba hacia abajo (orden de stacking, el *último* hijo
+     listado es el más alto), encuentra el primer hijo mapeado cuyo rectángulo —
+     ensanchado por su propio `border_width` — cubre el punto, y desciende dentro de ESE
+     hijo para repetir la búsqueda en coordenadas relativas, hasta encontrar al
+     descendiente más interno que realmente cubre el punto. Un fallo de consulta en
+     cualquier nivel se propaga como `TARGET_UNVERIFIABLE` — nunca se trata como "no hay
+     nada ahí" (lo cual dejaría pasar un clic que debería haberse bloqueado por una
+     ventana no verificable).
+   - `is_window_or_descendant(candidate, root)` camina hacia ARRIBA desde el candidato que
+     `topmost_at` encontró (el receptor real) vía `QueryTree.parent`, preguntando si
+     llega a nuestra ventana vinculada antes que al root. Esta es la dirección correcta:
+     la versión previa caminaba desde la ventana vinculada hacia arriba, lo cual podía
+     aceptar erróneamente un ANCESTRO de nuestra ventana como "receptor" incluso cuando un
+     HERMANO no relacionado dentro del mismo padre era en realidad el que estaba delante
+     en ese punto.
+   Esto nunca mueve el puntero real para comprobarlo — es puramente geométrico. Una
+   ventana distinta cubriendo el punto (el escenario de oclusión) da `TARGET_OCCLUDED`,
+   sin enviar ningún evento. Probado con configuraciones que no son una única ventana GTK
+   directamente bajo el root (ver Validación).
 4. **Para `act_click`, la revalidación 2–3 se repite DESPUÉS de enviar el `Motion`** —
    pasar el puntero por encima de un elemento puede por sí mismo cambiar la interfaz
    (tooltips, menús). El `ButtonPress`/`ButtonRelease` solo se envían si esa segunda
@@ -224,26 +239,59 @@ de la captura, y **antes de enviar cualquier evento físico** se revalida:
 comprobaciones y el envío real del evento XTest existe una ventana de tiempo que X11 no
 permite cerrar atómicamente sin bloquear el servidor X completo — lo cual este backend no
 hace. `resolve_target` minimiza esa ventana (revalida lo más tarde posible, justo antes de
-cada envío) pero no la elimina. La comprobación de ventana receptora tampoco desciende a
-subventanas internas de un mismo toplevel — en la práctica GTK (y la mayoría de
-tookits modernos) no crea una ventana X11 por widget, así que no hay nada más fino que
-resolver para clic/movimiento; se documenta como límite conocido, no como garantía
-inexistente.
+cada envío) pero no la elimina. No se promete ninguna garantía de entrega atómica: un
+*grab* activo de otro cliente (puntero o teclado), un cambio de jerarquía concurrente, o
+una carrera entre la resolución del receptor y el envío del evento XTest son limitaciones
+de X11 mismo, no de este código, y no pueden detectarse de forma fiable desde el lado
+observador. Se documentan honestamente como riesgo residual, nunca como "resuelto".
 
 ### Seguimiento de botones y liberación (`held`, `release_all`)
 
-`X11` mantiene `held: Option<u8>` — el botón que ESTE proceso dejó presionado sin soltar
-todavía. Nunca representa al usuario real (XTest no puede observar eso). `act_click`
-envía `Motion` → revalida → `ButtonPress` (marca `held`) → `ButtonRelease`
-**incondicional** (nunca gateado por cancelación, geometría, ni receptor — un botón
-presionado y no soltado es estrictamente peor que un clic cuyo objetivo cambió después
-de presionar). `release_all()` usa el `root` cacheado en `connect()` (no una consulta de
-geometría en vivo), precisamente para seguir funcionando cuando la ventana ya esté a
-medio destruir. Verificado contra el servidor X real, no solo por inspección de código:
+Corregido tras revisión: la versión original marcaba `held` solo DESPUÉS de confirmar el
+`ButtonPress`, y lo limpiaba INCONDICIONALMENTE tras intentar el `ButtonRelease` — ambos
+puntos podían dejar un botón físicamente retenido sin que el estado interno lo reflejara.
+
+`X11` mantiene `held: Option<(Held, String)>`, donde `Held` es un tri-estado:
+
+```rust
+enum Held { Confirmed(u8), Uncertain(u8) }
+```
+
+y el `String` es el id de sesión propietaria (ver más abajo). `act_click` marca
+`Uncertain(code)` **antes** de enviar el `ButtonPress` — en el instante en que se llama a
+`send_event` ya no se sabe con certeza que el servidor no lo recibió, incluso si la propia
+llamada devuelve un error — y solo lo sube a `Confirmed(code)` tras un `send_event` que
+confirma el *round-trip* (`.check()`). Si el `ButtonRelease` posterior falla, `held` **no**
+se limpia a `None`: permanece como estaba (nunca se "declara limpio" un actuador cuya
+liberación no pudo confirmarse), y ese estado retenido bloquea cualquier acción nueva
+(`BUSY`) hasta resolverse. Antes de presionar, además, se consulta `QueryPointer` (campo
+`mask`) para comprobar que ningún botón real ya está físicamente abajo — si lo está, se
+rechaza con `HELD_INPUT` sin enviar nada, evitando interferir con una entrada física del
+usuario real.
+
+`release_all(owner)` usa el `root` cacheado en `connect()` (no una consulta de geometría en
+vivo), para seguir funcionando cuando la ventana ya esté a medio destruir. Solo libera lo
+retenido por el `owner` que lo causó (ver propiedad de sesión, abajo); si no hay nada
+retenido, o lo retenido pertenece a otra sesión, es un no-op que devuelve `true`. Si
+intenta liberar lo suyo y el `send_event` de liberación falla, deja `held` en
+`Uncertain(code)` (nunca `None`) y devuelve `false`.
+
+Verificado contra el servidor X real, no solo por inspección de código:
 `release_all_actually_releases_a_physically_pressed_button` presiona un botón real,
-consulta `QueryPointer` (campo `mask`) para confirmar que el servidor X lo reporta como
-presionado, llama a `release_all()`, y vuelve a consultar para confirmar que ya no lo
-está.
+consulta `QueryPointer` para confirmar que el servidor X lo reporta como presionado,
+llama a `release_all(owner)`, y vuelve a consultar para confirmar que ya no lo está.
+`release_all_does_not_touch_a_button_held_by_a_different_session` prueba que una sesión
+distinta a la propietaria no puede liberar (ni alterar) ese estado.
+
+### Propiedad de sesión (`act_release_all`)
+
+`act_release_all` ahora exige `sessionId` y solo puede liberar lo que esa MISMA sesión
+causó que quedara retenido — nunca el estado global del backend, y nunca el de otra
+sesión, incluso si su propio permiso de actuación ha sido revocado (revocar actuación no
+despoja a una sesión de la propiedad de lo que ya había presionado). La futura parada de
+emergencia global (Drive 1.1c) usará un mecanismo deliberadamente distinto, sin
+`sessionId`, que sí afecta a todas las sesiones a la vez — no una llamada a
+`act_release_all` con un id nulo.
 
 ### Clasificación Rejected vs. Uncertain (`ActuationFailure`)
 
@@ -263,31 +311,55 @@ Uncertain, nunca como seguro.
 
 ### Deduplicación (`state.rs`)
 
-Tabla por sesión, indexada por `clientActionId`, cada entrada recordando el `Ticket` de
-actuación bajo el que se registró. Una búsqueda compara ese ticket con el vigente: si no
-coincide, la entrada es invisible — se trata como si nunca hubiera existido (`Fresh`),
-exactamente el requisito "no permitir que solicitudes antiguas reenviadas recuperen
-capacidad de actuación bajo una nueva generación". `Succeeded`/`Uncertain`/`Rejected` se
-devuelven siempre desde caché, sin re-ejecutar — `Uncertain` nunca se reintenta
-automáticamente, por nadie, ni siquiera tras expirar cualquier límite de memoria (al
-llenarse la tabla de una sesión, se rechazan IDs nuevos con `LIMIT_EXCEEDED`; nunca se
-desaloja una entrada existente para hacer sitio).
+Corregido tras revisión: la versión original indexaba cada entrada por el `Ticket` de
+actuación bajo el que se registró, y una búsqueda cuyo ticket ya no coincidía con el
+vigente trataba la entrada como invisible — `Fresh` — permitiendo que, tras revocar y
+reautorizar, una solicitud antigua reenviada con el mismo `clientActionId` se ejecutara de
+nuevo como si fuera genuinamente nueva. Esto contradecía directamente "no permitir que
+solicitudes antiguas reenviadas recuperen capacidad de actuación bajo una nueva
+generación".
 
-### Cancelación cooperativa real (`actuate()`)
+El diseño corregido: un `clientActionId`, una vez usado por una sesión, queda **reclamado
+permanentemente** durante toda la vida de esa sesión — `ActionRecord` ya no almacena
+ningún `Ticket`, y `action_lookup`/`begin_action`/`finish_action` ya no reciben uno como
+parámetro. Cualquier entrada existente (de cualquier generación pasada) se resuelve
+siempre vía `Known`/`Conflict`/`InFlight`; nunca vuelve a ser `Fresh`. `Succeeded`/
+`Uncertain`/`Rejected` se devuelven siempre desde caché, sin re-ejecutar — `Uncertain` nunca
+se reintenta automáticamente, por nadie, ni siquiera tras revocar y reautorizar, ni tras
+expirar cualquier límite de memoria (al llenarse la tabla de una sesión, se rechazan IDs
+nuevos con `LIMIT_EXCEEDED`; nunca se desaloja una entrada existente para hacer sitio). Un
+id genuinamente nunca visto sigue funcionando con normalidad tras reautorizar — el arreglo
+no deja la tabla entera "atascada", solo impide el reenvío de ids ya usados.
+
+### Cancelación cooperativa real y resultado incierto (`actuate()`)
 
 Un hilo de trabajo (`vision-actuate`) ejecuta la acción; el hilo despachador espera con
 `recv_timeout`. Si el despachador agota su plazo, **no se limita a dejar de esperar**:
-marca explícitamente un `AtomicBool` compartido (`cancel_requested`) antes de devolver
-`TIMEOUT` al cliente. El cierre que se ejecuta dentro del hilo de trabajo comprueba, antes
-de cada evento físico individual, tres condiciones — ese `AtomicBool`, que el ticket de
-actuación siga siendo el mismo con el que empezó, y que el socket del cliente siga
-conectado (`peer_open`) — deteniéndose en el acto si cualquiera falla, sin enviar el
-siguiente evento. Probado de extremo a extremo
-(`a_dispatcher_timeout_marks_the_action_uncertain_and_actually_stops_the_worker`): se
-fuerza un timeout real, se confirma que el despachador responde `TIMEOUT` antes de que el
-worker termine, y que el worker efectivamente nota la señal y se detiene por sí mismo
-poco después — no simplemente que el canal se abandona. La acción queda registrada como
-`Uncertain`, nunca como "cancelada con éxito".
+marca explícitamente un `AtomicBool` compartido (`cancel_requested`) antes de responder al
+cliente. El cierre que se ejecuta dentro del hilo de trabajo comprueba, antes de cada
+evento físico individual, **cinco** condiciones: ese `AtomicBool`; su **propio** deadline
+independiente (`Instant::now() >= deadline`, no solo la señal de cancelación — el worker
+nunca confía exclusivamente en que alguien más le avise); que el ticket de actuación siga
+siendo el mismo con el que empezó; que el socket del cliente siga conectado (`peer_open`);
+y, cuando la acción está anclada a un frame concreto (`anchor_frame_id`), que ese frame
+siga existiendo — revocar, expirar o liberar la referencia visual de origen nunca debe
+permitir que un evento mutante siga enviándose sobre ella. Cualquiera que falle detiene el
+hilo en el acto, sin enviar el siguiente evento.
+
+Corregido tras revisión: ante un timeout del despachador, el error devuelto al cliente es
+el propio `ACTION_UNCERTAIN` (no reintentable) desde la primera respuesta — nunca
+`TIMEOUT`, que está definido como reintentable para observaciones y sería semánticamente
+incorrecto para una actuación cuyo efecto físico es desconocido. Probado de extremo a
+extremo (`a_dispatcher_timeout_marks_the_action_uncertain_and_actually_stops_the_worker`):
+se fuerza un timeout real, se confirma que el despachador responde `ACTION_UNCERTAIN`
+antes de que el worker termine, y que el worker efectivamente nota la señal y se detiene
+por sí mismo poco después — no simplemente que el canal se abandona. La acción queda
+registrada como `Uncertain`, nunca como "cancelada con éxito".
+
+Si el arranque del hilo o la clonación del socket fallan DESPUÉS de haber registrado una
+entrada `Pending` en la tabla de deduplicación, `actuate()` la finaliza explícitamente como
+`Rejected`/`INTERNAL` antes de devolver el error — una entrada `Pending` nunca queda
+atascada para siempre por un fallo de arranque.
 
 ### Validación
 
@@ -305,11 +377,13 @@ poco después — no simplemente que el canal se abandona. La acción queda regi
 - **Cambios de geometría**: `a_geometry_change_since_capture_refuses_the_click` — se mueve
   la ventana real tras la captura, `TARGET_CHANGED`.
 - **Liberación de botones**: `release_all_actually_releases_a_physically_pressed_button` —
-  verificado contra el servidor X real vía `QueryPointer`.
+  verificado contra el servidor X real vía `QueryPointer`;
+  `release_all_does_not_touch_a_button_held_by_a_different_session` — una segunda sesión
+  no puede liberar (ni alterar) el estado retenido por otra.
 - **Permisos revocados, generaciones, dedup, timeout, ausencia de acceso público**:
   suite completa en `server.rs` (`act_ops_refuse_physical_availability_by_default...`,
   `act_move_requires_an_active_actuation_ticket`, `revoking_actuation_blocks_further_actions_immediately`,
-  `dedup_prevents_re_execution_within_a_generation_but_allows_it_fresh_after_reauthorization`,
+  `dedup_prevents_re_execution_within_a_generation_and_rejects_replay_after_reauthorization`,
   `a_dispatcher_timeout_marks_the_action_uncertain_and_actually_stops_the_worker`,
   `a_rejected_action_before_any_physical_event_preserves_its_exact_error_code_on_replay`,
   `an_uncertain_action_is_reported_consistently_and_is_never_silently_replayed`,
@@ -318,32 +392,56 @@ poco después — no simplemente que el canal se abandona. La acción queda regi
   `a_frame_with_no_coordinate_anchor_refuses_actuation`,
   `act_release_all_requires_physical_availability_but_never_a_ticket`) — todas llaman
   directamente a las funciones de dispatch reales (`act_move`/`act_click`/
-  `act_release_all`/`actuate`), nunca a una simulación paralela.
+  `act_release_all`/`actuate`), nunca a una simulación paralela; más, en `state.rs`,
+  `a_client_action_id_is_claimed_permanently_for_a_session_never_replayable_across_generations`
+  y `a_genuinely_new_client_action_id_still_works_after_reauthorization`, que prueban
+  directamente la corrección del punto 1 de la revisión a nivel de tabla de
+  deduplicación.
 - **Referencias visuales caducadas**: reutiliza exactamente el mismo mecanismo de TTL y
   `state::frame()` que ya usan `observe`/`inspect` desde Vision 1 (sin código nuevo que
   probar por separado) — `FRAME_UNAVAILABLE` para un `frameId` desconocido ya cubierto
   explícitamente (`an_expired_or_unknown_frame_is_refused_before_any_actuation_is_attempted`).
+  El propio worker de `actuate()` también revalida, antes de cada evento mutante, que el
+  frame de origen sigue existiendo (ver cancelación cooperativa, arriba).
 - `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
-- `cargo test --locked`: 33 tests unitarios + 5 de integración Vision 1-3 (sin modificar)
-  + 1 de compatibilidad Node — 39 en total.
+- `cargo test --locked`: 35 tests unitarios + 5 de integración Vision 1-3 (sin modificar)
+  + 1 de compatibilidad Node — 41 en total.
 - **Regresión completa de Vision bajo Xvfb**, incluido el cliente real de AIVOR CLI:
   `tests/xvfb_e2e.py --large --cli <checkout>` — las 5 escenas de Vision 3
   (`live`/`absent`/`stalled`/`broken`/downscale grande) más las 24 pruebas reales de
   `test/ultra-vision.test.js` (AIVOR CLI, Vision 2/3, sin modificar) pasan contra el
   binario de esta rama.
-- Comparación completa contra `main` (`origin/main`, commit `e449fe9` — Drive 1.1a ya
-  mergeado): 18 tests allí, 39 aquí, cero regresión.
+- Comparación completa contra `main` (`origin/main` — Drive 1.1a ya mergeado): cero
+  cambios en AIVOR CLI, cero regresión en Vision 1-3.
 
-## Diseño congelado para PRs futuros (no implementado en 1.1a)
+## Correcciones aplicadas tras la revisión del PR #3 (antes de mergear)
 
-Puntos identificados en la revisión de 1.1a. Dos de los cuatro ya están implementados en
-esta entrega (1.1b); los otros dos siguen pendientes, vinculantes para 1.1c:
+Cinco hallazgos de la revisión, todos corregidos en esta misma entrega, sin ampliar el
+alcance ni implementar Drive 1.1c/teclado:
+
+1. **Deduplicación entre generaciones** — corregido (ver sección de Deduplicación, arriba):
+   un `clientActionId` queda reclamado permanentemente por sesión, nunca vuelve a ser
+   `Fresh` tras revocar/reautorizar.
+2. **Seguimiento y liberación de botones** — corregido (ver sección de `held`/`release_all`,
+   arriba): tri-estado `Held::{Uncertain,Confirmed}`, marcado antes de presionar, nunca
+   limpiado sin confirmación de liberación, guardia de entrada física ajena (`HELD_INPUT`).
+3. **Propiedad de la sesión** — corregido: `act_release_all`/`release_all` exigen
+   `sessionId`/`owner`, una sesión nunca puede liberar recursos de otra.
+4. **Seguridad del objetivo X11** — corregido: `topmost_at` recursivo con manejo de
+   `border_width` y `TARGET_UNVERIFIABLE` en fallos de consulta;
+   `is_window_or_descendant` reemplaza a `ancestor_chain` con la dirección correcta.
+5. **Timeout, referencias y resultado incierto** — corregido: `ACTION_UNCERTAIN` no
+   reintentable en vez de `TIMEOUT` desde la primera respuesta; el worker comprueba su
+   propio deadline y la vigencia del frame de origen antes de cada evento; limpieza
+   explícita de la entrada `Pending` si el arranque del hilo o la clonación del socket
+   fallan.
+
+## Diseño congelado para PRs futuros (no implementado todavía)
+
+Puntos identificados en la revisión de 1.1a, todos ya implementados en 1.1b (ver arriba):
 
 1. ~~**Protección frente al reenvío de solicitudes antiguas bajo una nueva generación de
-   autorización.**~~ **Implementado en 1.1b** — `state.rs`'s tabla de deduplicación indexa
-   exactamente por `(generación_de_ticket, clientActionId)`, verificado por test
-   (`a_stale_generation_entry_is_invisible_to_the_new_generation_and_can_start_fresh`,
-   `dedup_prevents_re_execution_within_a_generation_but_allows_it_fresh_after_reauthorization`).
+   autorización.**~~ **Implementado y corregido en 1.1b** — ver sección de Deduplicación.
 2. ~~**Cancelación efectiva del worker al alcanzar su deadline.**~~ **Implementado en
    1.1b** — ver «Cancelación cooperativa real» arriba, verificado de extremo a extremo
    contra un timeout real, no simulado.
