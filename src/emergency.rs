@@ -22,11 +22,19 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+
+// Test-only fault injection seam — see `spawn_supervisor`'s own doc comment for why this
+// exists instead of trying to force a real OS thread-spawn failure.
+#[cfg(test)]
+static FORCE_SUPERVISOR_SPAWN_FAILURE: AtomicBool = AtomicBool::new(false);
 
 use x11rb::{
     connection::Connection,
@@ -60,9 +68,23 @@ fn unpack(packed: u64) -> (u64, bool) {
     (packed >> 1, packed & 1 != 0)
 }
 
+// Review fix (round 3, finding 4): the monitor's own health was a plain `AtomicBool`,
+// which let a LATE, unconditional `store(true, ...)` (publishing healthy after startup
+// finished) silently overwrite a permanent failure that had already landed in the
+// meantime (e.g. the supervisor's own `FailClosed` firing before the main monitor thread
+// got around to publishing healthy). A tri-state value with a one-way CAS closes this:
+// `NEVER_STARTED` may only ever advance to `HEALTHY` via a compare-exchange that fails
+// harmlessly if the state has already moved past it — and `FAILED` is reached via a plain
+// store that always wins, exactly like `trigger_stop`'s own "a stop always wins" CAS.
+// There is no code path back from `FAILED` (no auto-restart in this entry — see this
+// module's own top doc comment), so this is a strictly one-directional ratchet.
+const MONITOR_NEVER_STARTED: u8 = 0;
+const MONITOR_HEALTHY: u8 = 1;
+const MONITOR_FAILED: u8 = 2;
+
 pub struct EmergencyState {
     packed: AtomicU64,
-    monitor_healthy: AtomicBool,
+    monitor_status: AtomicU8,
     // Drive 1.1c, condition 2: an EXPLICIT count of actuation requests admitted into the
     // dedup table (see server.rs's `actuate`) but not yet fully resolved — incremented at
     // admission, decremented via `AdmissionGuard`'s `Drop`. `clear_emergency_stop` refuses
@@ -85,7 +107,7 @@ impl EmergencyState {
             packed: AtomicU64::new(pack(0, false)),
             // Fail-closed: nothing may ever report actuation as available until a real
             // monitor thread has proven itself operational (see `mark_monitor_healthy`).
-            monitor_healthy: AtomicBool::new(false),
+            monitor_status: AtomicU8::new(MONITOR_NEVER_STARTED),
             admitted: AtomicU64::new(0),
         }
     }
@@ -98,18 +120,39 @@ impl EmergencyState {
         unpack(self.packed.load(Ordering::Acquire)).0
     }
 
+    // Review fix (round 3, finding 2): `generation()` and `is_stopped()` are each their
+    // own, separate atomic load — calling both back-to-back (as `authorize_actuation`
+    // once did) leaves a window between them in which a stop can land, bumping the
+    // generation a caller then reads as if it were still the pre-stop value while having
+    // already missed the `stopped` bit flipping. A single load of the packed word, read
+    // and unpacked together, can never tear that way — whoever reads it either observes
+    // the state entirely before a given transition or entirely after it, never a mix.
+    pub fn snapshot(&self) -> (u64, bool) {
+        unpack(self.packed.load(Ordering::Acquire))
+    }
+
     pub fn monitor_healthy(&self) -> bool {
-        self.monitor_healthy.load(Ordering::Acquire)
+        self.monitor_status.load(Ordering::Acquire) == MONITOR_HEALTHY
     }
 
     // Called only by the monitor thread itself, only once its startup checks (connect,
-    // XInput2 version negotiation, event selection, keycode discovery) have all actually
-    // succeeded — see this module's own top doc comment. `pub(crate)` (rather than
+    // XInput2 version negotiation, event selection, keycode discovery, AND successfully
+    // starting its supervisor — see `run_monitor`) have all actually succeeded. A
+    // compare-exchange guarded by `MONITOR_NEVER_STARTED`: if the status has already
+    // moved to `MONITOR_FAILED` (e.g. the supervisor's own `FailClosed` already fired
+    // before this call runs — review condition 4's "no debe poder sobrescribir un fallo
+    // permanente con una publicación tardía de healthy"), this is a harmless no-op
+    // instead of clobbering that failure back to healthy. `pub(crate)` (rather than
     // private) solely so integration tests in server.rs can drive a real, healthy
     // `EmergencyState` without needing to stand up an actual XInput2 connection for
     // scenarios that aren't specifically testing the monitor itself.
     pub(crate) fn mark_monitor_healthy(&self) {
-        self.monitor_healthy.store(true, Ordering::Release);
+        let _ = self.monitor_status.compare_exchange(
+            MONITOR_NEVER_STARTED,
+            MONITOR_HEALTHY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     // A new stop ALWAYS wins: a compare-exchange loop that only ever increments the
@@ -136,9 +179,12 @@ impl EmergencyState {
     // Losing the ability to ever detect a FUTURE emergency is itself treated as one: a
     // fatal monitor failure stops actuation immediately, exactly like a deliberate
     // gesture, AND permanently disables any future rearm (no auto-restart in this entry —
-    // see `monitor_healthy`'s own doc comment).
+    // see `monitor_healthy`'s own doc comment). A plain store, not a CAS: a failure always
+    // wins over whatever the status currently is (including a concurrent, legitimate
+    // first-time "healthy" publish — see `mark_monitor_healthy`'s own doc comment for why
+    // that direction is instead guarded).
     pub fn mark_monitor_unhealthy_and_stop(&self) -> u64 {
-        self.monitor_healthy.store(false, Ordering::Release);
+        self.monitor_status.store(MONITOR_FAILED, Ordering::Release);
         self.trigger_stop()
     }
 
@@ -289,16 +335,21 @@ fn discover_escape_keycode<C: Connection>(conn: &C) -> Option<u8> {
 struct FailClosed {
     state: Arc<EmergencyState>,
     backend: Arc<Mutex<Backend>>,
-    generation: u64,
 }
 
 impl Drop for FailClosed {
     fn drop(&mut self) {
-        self.state.mark_monitor_unhealthy_and_stop();
+        // Review fix (round 3, finding 1): `mark_monitor_unhealthy_and_stop` itself
+        // ADVANCES the generation (it calls `trigger_stop` internally) — a generation
+        // captured earlier (e.g. at the moment this guard was constructed) is already
+        // stale by the time this runs. Cleanup must be scoped to the generation this
+        // very stop just produced, or `spawn_emergency_cleanup`'s own staleness check
+        // would discard it on arrival, defeating the whole point of this guard.
+        let generation = self.state.mark_monitor_unhealthy_and_stop();
         spawn_emergency_cleanup(
             Arc::clone(&self.backend),
             Arc::clone(&self.state),
-            self.generation,
+            generation,
         );
     }
 }
@@ -318,15 +369,12 @@ pub fn spawn_monitor(
     thread::Builder::new()
         .name("vision-emergency".into())
         .spawn(move || {
-            // Armed with generation 0 here — `run_monitor` only ever observes it to seed
-            // the supervisor with the SAME connection, and the guard's own cleanup is
-            // scoped by whatever generation is CURRENT at the moment it actually fires,
-            // not whatever was captured at spawn time (see `spawn_emergency_cleanup`'s
-            // own doc comment on why that distinction matters).
+            // The guard's own cleanup is scoped by whatever generation
+            // `mark_monitor_unhealthy_and_stop` actually produces WHEN IT FIRES, never a
+            // value captured here at spawn time (see `FailClosed`'s own doc comment).
             let _guard = FailClosed {
                 state: Arc::clone(&state),
                 backend: Arc::clone(&backend),
-                generation: state.generation(),
             };
             let _ = run_monitor(&display, &state, &backend);
             // `_guard` drops here (or during an unwind if `run_monitor` or anything it
@@ -367,9 +415,19 @@ fn run_monitor(
     // `wait_for_event`) rather than opening a second one, so a probe genuinely exercises
     // the connection this loop depends on, not a different one that could still be fine
     // while this one is wedged.
-    spawn_supervisor(Arc::clone(&conn), Arc::clone(state), Arc::clone(backend));
+    //
+    // Review fix (round 3, finding 4): the spawn's own `Result` is now propagated (`?`)
+    // instead of discarded — if the supervisor thread itself fails to start (e.g. OS
+    // resource exhaustion), this function returns before ever reaching
+    // `mark_monitor_healthy` below, so the monitor can never publish healthy with no
+    // supervision actually running. The outer `FailClosed` guard (see `spawn_monitor`)
+    // then fails closed exactly as it would for any other startup failure.
+    spawn_supervisor(Arc::clone(&conn), Arc::clone(state), Arc::clone(backend))?;
 
     // Everything above must succeed before actuation can ever be considered available.
+    // A no-op if the status has already moved to `MONITOR_FAILED` in the meantime (e.g.
+    // the supervisor's own `FailClosed` already fired) — see `mark_monitor_healthy`'s own
+    // doc comment.
     state.mark_monitor_healthy();
 
     let mut detector = EscapeGestureDetector::new(DOUBLE_ESCAPE_WINDOW);
@@ -412,18 +470,31 @@ fn run_monitor(
 // Exits (dropping its own `FailClosed` guard, which marks the monitor unhealthy) the
 // first time a probe fails OR doesn't answer within `SUPERVISION_TIMEOUT` — including if
 // this very thread panics, per `FailClosed`'s own doc comment.
+//
+// Review fix (round 3, finding 4): returns the real `io::Result` of spawning the
+// supervisor thread instead of discarding it — the caller (`run_monitor`) propagates a
+// failure here with `?`, BEFORE ever publishing healthy, rather than silently running
+// with no supervision at all.
 fn spawn_supervisor(
     conn: Arc<RustConnection>,
     state: Arc<EmergencyState>,
     backend: Arc<Mutex<Backend>>,
-) {
-    let _ = thread::Builder::new()
+) -> io::Result<thread::JoinHandle<()>> {
+    // Test-only fault injection: there is no portable, deterministic way to make a real
+    // OS thread spawn actually fail on demand, so this lets a test exercise the REAL
+    // `run_monitor` control flow (not a reimplementation of it) for "the supervisor
+    // itself never started" without needing OS-level resource exhaustion. Armed and
+    // auto-disarmed by the test that uses it; always `false` outside `cargo test`.
+    #[cfg(test)]
+    if FORCE_SUPERVISOR_SPAWN_FAILURE.swap(false, Ordering::AcqRel) {
+        return Err(io::Error::other("test-forced supervisor spawn failure"));
+    }
+    thread::Builder::new()
         .name("vision-emergency-supervisor".into())
         .spawn(move || {
             let _guard = FailClosed {
                 state: Arc::clone(&state),
                 backend,
-                generation: state.generation(),
             };
             loop {
                 thread::sleep(SUPERVISION_INTERVAL);
@@ -434,7 +505,7 @@ fn spawn_supervisor(
             // An unreachable `#[allow(unreachable_code)]`-free end: the loop above only
             // ever exits via the early `return`, keeping `_guard`'s unconditional Drop as
             // the single place this thread's exit is ever handled.
-        });
+        })
 }
 
 // A cheap, harmless, bounded round-trip request on `conn` — `GetInputFocus` has no side
@@ -631,6 +702,29 @@ mod tests {
             assert!(state.is_stopped());
         }
 
+        // Review fix (round 3, finding 4): a late, legitimate "startup finished, publish
+        // healthy" call must never be able to overwrite a permanent failure that already
+        // landed first — `mark_monitor_healthy` is a one-way CAS guarded by
+        // `MONITOR_NEVER_STARTED`, so once the status has moved to `MONITOR_FAILED` this
+        // becomes a harmless no-op rather than clobbering it back to healthy.
+        #[test]
+        fn a_late_publish_of_healthy_can_never_overwrite_a_permanent_failure() {
+            let state = EmergencyState::new();
+            state.mark_monitor_unhealthy_and_stop();
+            assert!(!state.monitor_healthy());
+            assert!(state.is_stopped());
+
+            // Simulates the exact race: the supervisor's own `FailClosed` already fired
+            // (above) before the main monitor thread got around to calling this.
+            state.mark_monitor_healthy();
+
+            assert!(
+                !state.monitor_healthy(),
+                "a failure that already landed must never be overwritten by a later healthy publish"
+            );
+            assert!(state.is_stopped());
+        }
+
         #[test]
         fn admission_guard_tracks_concurrent_in_flight_count_via_raii() {
             let state = Arc::new(EmergencyState::new());
@@ -662,7 +756,6 @@ mod tests {
             let guard = FailClosed {
                 state: Arc::clone(&state),
                 backend,
-                generation: state.generation(),
             };
             drop(guard);
             assert!(!state.monitor_healthy());
@@ -677,11 +770,7 @@ mod tests {
             let handle = {
                 let state = Arc::clone(&state);
                 thread::spawn(move || {
-                    let _guard = FailClosed {
-                        state,
-                        backend,
-                        generation: 0,
-                    };
+                    let _guard = FailClosed { state, backend };
                     panic!("simulated monitor-thread failure");
                 })
             };
@@ -770,6 +859,40 @@ mod xvfb_tests {
         assert!(
             !state.is_stopped(),
             "a double-Escape delivered via XTEST must never trigger the physical kill switch"
+        );
+    }
+
+    // Review fix (round 3, finding 4): if the supervisor thread itself never actually
+    // starts, the monitor must never publish healthy — exercises the REAL `spawn_monitor`
+    // → `run_monitor` → `spawn_supervisor` control flow (via the fault-injection seam,
+    // since a real OS thread-spawn failure can't be forced portably), proving
+    // `mark_monitor_healthy` is genuinely unreachable on this path, not merely that it
+    // would be skipped in theory.
+    #[test]
+    fn a_supervisor_that_fails_to_spawn_never_lets_the_monitor_publish_healthy() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!(
+                "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see docs/VISION-3.md)"
+            );
+            return;
+        };
+        FORCE_SUPERVISOR_SPAWN_FAILURE.store(true, Ordering::Release);
+        let state = Arc::new(EmergencyState::new());
+        let backend = Arc::new(Mutex::new(Backend::Fixture));
+        let _handle = spawn_monitor(display, Arc::clone(&state), backend)
+            .expect("must spawn the monitor thread");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.is_stopped() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            state.is_stopped(),
+            "a supervisor that fails to spawn must still fail the WHOLE monitor closed"
+        );
+        assert!(
+            !state.monitor_healthy(),
+            "healthy must never be published when the supervisor never actually started"
         );
     }
 
@@ -863,5 +986,147 @@ mod xvfb_tests {
         let (conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
         let conn = Arc::new(conn);
         assert!(probe_once(&conn, SUPERVISION_TIMEOUT));
+    }
+
+    // Review fix (round 3, finding 1): `FailClosed::drop` must scope its cleanup to the
+    // generation `mark_monitor_unhealthy_and_stop` actually just produced, never one
+    // captured earlier — proven here against a REAL retained X11 button, not just the
+    // `stopped`/`monitor_healthy` flags (which the earlier, buggy version also flipped
+    // correctly; only the cleanup's own staleness guard was silently discarding the
+    // release). This reproduces the exact failure mode: the generation observed when the
+    // guard was first stood up is deliberately stale by the time it drops.
+    mod fail_closed_releases_real_hardware {
+        use super::*;
+        use crate::capture::{ActuationFailure, ActuationTarget, Button, X11};
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Child, ChildStdout, Command, Stdio},
+        };
+
+        struct Fixture {
+            child: Child,
+            stdout: BufReader<ChildStdout>,
+        }
+
+        impl Fixture {
+            fn spawn() -> Self {
+                let mut child = Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/x11_click_fixture.py"
+                    ))
+                    .args(["420", "270"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("failed to spawn GTK fixture — requires python3 + PyGObject + Gtk3");
+                let stdout = BufReader::new(child.stdout.take().unwrap());
+                Self { child, stdout }
+            }
+
+            fn window(&mut self) -> u32 {
+                let mut line = String::new();
+                self.stdout
+                    .read_line(&mut line)
+                    .expect("fixture stdout closed unexpectedly");
+                let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                value["window"].as_u64().unwrap() as u32
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn leave_a_retained_button(x11: &mut X11, owner: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let snapshot = x11
+                .capture(deadline, &|| true)
+                .expect("capture must succeed against the real fixture window");
+            let target = ActuationTarget {
+                anchor_rect: snapshot.window_rect.unwrap(),
+                frame_size: [snapshot.width, snapshot.height],
+                point: [(snapshot.width / 2) as i64, (snapshot.height / 2) as i64],
+            };
+            x11.force_send_failure_in(3); // Motion, Press (real), Release (synthetic failure)
+            let result = x11.act_click(target, Button::Left, owner, &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "INTERNAL",
+                    physical_effect: true
+                }),
+                "setup precondition: the release must have failed, leaving a real retained button"
+            );
+            assert!(
+                x11.is_held_by(owner),
+                "setup precondition: must be retained"
+            );
+        }
+
+        fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+            while Instant::now() < deadline {
+                if done() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        }
+
+        #[test]
+        fn a_simulated_monitor_failure_actually_releases_a_retained_button_not_just_the_flags() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn();
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            leave_a_retained_button(&mut x11, "owner");
+            let backend = Arc::new(Mutex::new(Backend::X11(Box::new(x11))));
+            let state = Arc::new(EmergencyState::new());
+            state.mark_monitor_healthy();
+
+            // Deliberately stale: an earlier version of `FailClosed` captured exactly
+            // this value at construction time and handed it to `spawn_emergency_cleanup`
+            // unchanged — but `mark_monitor_unhealthy_and_stop` (called from `Drop`)
+            // ADVANCES the generation, so that captured value is already one behind by
+            // the time cleanup actually needs it.
+            let stale_generation_if_captured_too_early = state.generation();
+
+            let guard = FailClosed {
+                state: Arc::clone(&state),
+                backend: Arc::clone(&backend),
+            };
+            drop(guard);
+
+            assert!(!state.monitor_healthy());
+            assert!(state.is_stopped());
+            assert_ne!(
+                stale_generation_if_captured_too_early,
+                state.generation(),
+                "the stop triggered by this guard must have advanced the generation"
+            );
+
+            let deadline = Instant::now() + wire_io_timeout() + Duration::from_secs(1);
+            let released = wait_until(deadline, || {
+                let guard = backend.lock().unwrap();
+                let Backend::X11(x11) = &*guard else {
+                    panic!("expected the X11 backend")
+                };
+                !x11.is_held_by("owner")
+            });
+            assert!(
+                released,
+                "a monitor failure must actually release what it was holding, not just flip stopped/healthy"
+            );
+        }
+
+        fn wire_io_timeout() -> Duration {
+            crate::wire::IO_TIMEOUT
+        }
     }
 }

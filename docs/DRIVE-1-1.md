@@ -870,6 +870,103 @@ acotada de `admitted_count() == 0`, después liberación acotada del backend) se
 - Regresión completa del cliente real de AIVOR CLI (24 pruebas) sin cambios: cero
   regresión.
 
+## Tercera ronda de correcciones tras revisión del commit 61805e7 (antes de mergear)
+
+Cuatro hallazgos adicionales sobre el mismo PR #4, todos cerrados sin ampliar alcance.
+
+### 1. `FailClosed` usaba una generación obsoleta
+
+`mark_monitor_unhealthy_and_stop()` avanza la generación internamente (llama a
+`trigger_stop`), pero `FailClosed::drop` capturaba `self.generation` en el momento de
+CONSTRUIR la guarda y se la pasaba, sin cambios, a `spawn_emergency_cleanup` — la propia
+comprobación de generación de la limpieza (`state.generation() != generation`) descartaba
+entonces su propia liberación, porque la generación real ya había avanzado. Corregido
+usando el valor que `mark_monitor_unhealthy_and_stop()` REALMENTE devuelve en el instante en
+que se dispara, nunca uno capturado antes; el campo `generation` se elimina por completo de
+`FailClosed` (ya no hace falta). Nueva regresión real bajo Xvfb
+(`emergency::xvfb_tests::fail_closed_releases_real_hardware`): un fallo simulado del monitor
+libera de verdad un botón retenido en una ventana GTK real, no solo cambia los flags
+`stopped`/`monitor_healthy` — el test reproduce explícitamente el mecanismo exacto del fallo
+(captura una generación "si se hubiera leído demasiado pronto" y confirma que NO coincide
+con la generación real tras el fallo).
+
+### 2. Carrera residual en `authorize_actuation`
+
+`is_stopped()` y `generation()` se leían como dos cargas atómicas independientes — una
+parada podía aterrizar entre ambas, de modo que el epoch capturado ya reflejaba la
+generación posterior a la parada mientras la comprobación posterior al commit solo
+comparaba igualdad de generación (nunca detectaba el bit `stopped`). `EmergencyState` gana
+`snapshot() -> (u64, bool)`, una única carga atómica del valor empaquetado — `is_stopped` y
+`generation` nunca vuelven a leerse por separado en el camino de autorización.
+`authorize_actuation` toma un snapshot coherente antes de comprometer el grant y otro
+después; si CUALQUIERA de los dos difiere (generación distinta O ahora detenido), responde
+`EMERGENCY_STOPPED`. Nuevo seam de pruebas `Service::authorize_actuation_gate` (mismo patrón
+que `capture_gate`) deja pausar la operación REAL justo después del snapshot y antes del
+commit; nueva prueba
+(`authorize_actuation_never_survives_a_stop_landing_between_its_snapshot_and_its_commit`)
+dispara una parada real exactamente en esa ventana a través del control op real (no
+manipulación directa de `State`), confirma `EMERGENCY_STOPPED`, y confirma además que un
+rearme posterior de la MISMA generación no revive el grant.
+
+### 3. Rearmes concurrentes y efectos secundarios obsoletos
+
+El CAS final de `clear_emergency_stop` protegía la transición de estado, pero no los
+efectos ya ejecutados (liberación acotada del backend, `revoke_all_act_grants`) si una
+SEGUNDA llamada concurrente para el mismo episodio terminaba sus propias fases DESPUÉS de
+que una primera llamada ya hubiera rearmado y una sesión nueva y legítima ya hubiera
+autorizado y empezado a actuar. Nuevo `Service::rearm_lock: Mutex<()>` — nunca tocado por
+`trigger_stop`, el monitor o `spawn_emergency_cleanup` (la vía de parada nunca debe poder
+bloquearse) — serializa las dos fases destructivas; justo tras adquirirlo se revalida un
+snapshot completo: si la generación cambió, se rehúsa con `RECOVERY_PENDING` (un episodio
+más nuevo ya superó a este); si sigue la misma generación pero ya no está parado, se
+responde éxito sin tocar nada (otra llamada ya rearmó este episodio exacto). Nueva prueba
+determinista
+(`a_delayed_clear_never_revokes_a_grant_authorized_after_a_concurrent_rearm_already_succeeded`)
+mantiene el lock en el hilo de prueba (simulando una primera llamada en curso), deja una
+segunda llamada real encolada, rearma y autoriza una sesión nueva, y confirma que la llamada
+encolada reporta éxito sin revocar el grant recién emitido.
+
+Además, `admit()` (el contador de admisión que usa `clear_emergency_stop`) se movió
+DENTRO de la misma adquisición del lock de `State` que confirma `begin_action` — antes se
+llamaba después de soltar ese lock, dejando una ventana real (aunque estrecha) en la que
+una acción ya figuraba `Pending` en la tabla de deduplicación sin que el contador de
+admisión aún lo reflejara. Nueva prueba
+(`admission_count_and_the_dedup_pending_entry_become_observable_together`) confirma que, en
+el instante en que `admitted_count()` es observable como no-cero, la tabla de deduplicación
+ya muestra la acción como `InFlight` — nunca uno sin el otro.
+
+### 4. Arranque del supervisor fail-closed
+
+`spawn_supervisor` descartaba el `Result` de `thread::Builder::spawn` — si el hilo
+supervisor no llegaba a arrancar, el monitor publicaba `healthy` igualmente, sin ninguna
+supervisión real en marcha. Corregido propagando ese `Result` (`spawn_supervisor(...)?`
+dentro de `run_monitor`, antes de `mark_monitor_healthy`). Además, `monitor_healthy` pasa de
+un `AtomicBool` simple a un estado de tres valores (`MONITOR_NEVER_STARTED` /
+`MONITOR_HEALTHY` / `MONITOR_FAILED`) con una compare-exchange de un solo sentido:
+`mark_monitor_healthy` solo puede avanzar desde `NEVER_STARTED`, así que una publicación
+tardía de "sano" nunca puede sobrescribir un fallo permanente que ya haya llegado primero
+(p. ej. si el supervisor falla antes de que el hilo principal del monitor llegue a publicar
+sano) — `mark_monitor_unhealthy_and_stop` sigue siendo una escritura incondicional que
+siempre gana, igual que `trigger_stop`. Dos pruebas nuevas: una puramente a nivel de
+`EmergencyState` (`a_late_publish_of_healthy_can_never_overwrite_a_permanent_failure`)
+simulando exactamente esa carrera, y una de integración real bajo Xvfb
+(`a_supervisor_that_fails_to_spawn_never_lets_the_monitor_publish_healthy`) que fuerza, vía
+un seam de pruebas exclusivo (`FORCE_SUPERVISOR_SPAWN_FAILURE` — no hay forma portable de
+forzar un fallo real de `thread::Builder::spawn` a demanda), el fallo real del arranque del
+supervisor a través de `spawn_monitor`/`run_monitor` reales, confirmando que `monitor_healthy`
+nunca llega a ser `true`.
+
+### Validación de esta ronda
+
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- `cargo test --locked`: 81 unitarios + 5 de integración + 1 de compatibilidad Node = 87 en
+  total bajo Xvfb; cero regresión sobre los 81 previos.
+- Regresión completa del cliente real de AIVOR CLI (24 pruebas) sin cambios: cero
+  regresión.
+- Se conservan todas las aserciones y límites de validación honestos de las rondas
+  anteriores (Xvfb no puede producir una pulsación genuinamente física, documentado sin
+  cambios).
+
 ## Diseño congelado — estado final
 
 Los dos puntos que 1.1a dejó pendientes y 1.1b congeló quedan resueltos en esta entrega:
@@ -955,5 +1052,17 @@ redetección de keycode en `MappingNotify`, comprobación de generación en
 `clear_emergency_stop` en dos fases, invalidación por epoch en `authorize_actuation` y
 `actuate()`, tests nuevos), `src/state.rs` (`act_grant_epoch`,
 `set_act_grant_at_epoch`/`act_ticket_valid_at`, tests), este documento.
+
+**Sin tocar**: el resto de la lista "Sin tocar" de 1.1c sigue aplicando sin excepción.
+
+### Tercera ronda de correcciones (mismo PR #4)
+
+**Modificados**: `src/emergency.rs` (`FailClosed` ya no captura una generación obsoleta,
+`EmergencyState::snapshot`, `monitor_status` de tres estados con CAS de un solo sentido,
+`spawn_supervisor` propaga su `Result`, seam de pruebas `FORCE_SUPERVISOR_SPAWN_FAILURE`,
+tests nuevos), `src/server.rs` (`Service::rearm_lock`, `clear_emergency_stop` revalida un
+snapshot completo tras adquirirlo, `admit()` movido dentro del lock de `begin_action`,
+`authorize_actuation` usa `snapshot()` coherente + nuevo seam
+`authorize_actuation_gate`, tests nuevos), este documento.
 
 **Sin tocar**: el resto de la lista "Sin tocar" de 1.1c sigue aplicando sin excepción.

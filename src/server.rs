@@ -49,6 +49,18 @@ struct Service {
     // health, and in-flight admission count. Lock-free by design (see emergency.rs's own
     // top doc comment) so nothing here can ever be blocked by a hung backend or session.
     emergency: Arc<EmergencyState>,
+    // Review fix (round 3, finding 3): serializes `clear_emergency_stop`'s own destructive
+    // phases (bounded backend release, revoking every grant) — never acquired by anything
+    // else, so it can never block or be blocked by the stop path itself (`trigger_stop`,
+    // the monitor, or `spawn_emergency_cleanup` never touch it). Without this, two
+    // concurrent (or simply overlapping) `clear_emergency_stop` calls targeting the SAME
+    // original episode could let the second one finish its lengthy phases AFTER the first
+    // one already rearmed and a brand-new, legitimate session was authorized and started
+    // actuating — forcibly releasing that new session's backend state and revoking its
+    // fresh grant, even though the second call's own final CAS would correctly fail and
+    // report `RECOVERY_PENDING`. The side effects before that CAS are not themselves
+    // undone by it failing.
+    rearm_lock: Mutex<()>,
     #[cfg(test)]
     capture_gate: Mutex<Option<CaptureGate>>,
     // Drive 1.1b: a test-only override that bypasses EVERY structural availability check
@@ -62,6 +74,13 @@ struct Service {
     // `cargo test`.
     #[cfg(test)]
     force_actuation_reachable: Mutex<bool>,
+    // Review fix (round 3, finding 2): test-only seam letting an integration test pause a
+    // REAL `authorize_actuation` call right after it takes its coherent emergency-state
+    // snapshot but before it commits the grant — lets a test deterministically race a
+    // concurrent stop against that exact window using the real control op, not a
+    // simulation of it. Does not exist in a binary anyone could run.
+    #[cfg(test)]
+    authorize_actuation_gate: Mutex<Option<CaptureGate>>,
 }
 
 impl Service {
@@ -74,10 +93,13 @@ impl Service {
             observers: AtomicUsize::new(0),
             actuation_enabled,
             emergency: Arc::new(EmergencyState::new()),
+            rearm_lock: Mutex::new(()),
             #[cfg(test)]
             capture_gate: Mutex::new(None),
             #[cfg(test)]
             force_actuation_reachable: Mutex::new(false),
+            #[cfg(test)]
+            authorize_actuation_gate: Mutex::new(None),
         }
     }
 
@@ -729,23 +751,37 @@ fn control(
         // immediately useless (and revoked again the moment a rearm happens) only
         // invites confusion.
         //
-        // Review fix (condition 2): the grant is stamped with the emergency generation
-        // observed just before committing it, and — after committing — that SAME
-        // generation is re-read. If a stop landed in the narrow window between the two
-        // (vanishingly unlikely, but not impossible), the grant we just minted is
-        // ALREADY stale the instant it exists; reporting success anyway would be a lie,
-        // so this re-check reports `EMERGENCY_STOPPED` instead, exactly as if the stop
-        // had been observed a moment earlier. No unsafe state is possible either way —
-        // `State::act_ticket_valid_at` would already read this grant as unusable — this
-        // purely makes the RESPONSE itself truthful too.
+        // Review fix (round 2, condition 2 / round 3, finding 2): the grant is stamped
+        // with the emergency generation observed in a SINGLE coherent snapshot (never
+        // `is_stopped()` and `generation()` read as two separate atomic loads — a stop
+        // landing between them could otherwise bump the generation a caller reads as if
+        // it were still the pre-stop value, defeating the whole check), and — after
+        // committing — that same snapshot is retaken in full. If a stop (or a stop
+        // followed by a rearm) occurred anywhere in the window — detected as EITHER the
+        // generation having moved OR the state now reading stopped — the grant we just
+        // minted is already stale the instant it exists; reporting success anyway would
+        // be a lie, so this re-check reports `EMERGENCY_STOPPED` instead, exactly as if
+        // the stop had been observed a moment earlier. No unsafe state is possible either
+        // way — `State::act_ticket_valid_at` would already read a generation-mismatched
+        // grant as unusable — this purely makes the RESPONSE itself truthful too, and
+        // guarantees an authorization concurrent with a stop can never carry over as
+        // valid past a subsequent rearm (a rearm never bumps the generation on its own,
+        // so a grant stamped with the CURRENT pre-stop generation would otherwise still
+        // "match" after a same-generation rearm).
         Some("authorize_actuation") => {
             if !service.actuation_enabled {
                 return Err("ACTUATION_DISABLED");
             }
-            if service.emergency.is_stopped() {
+            let (epoch, stopped) = service.emergency.snapshot();
+            if stopped {
                 return Err("EMERGENCY_STOPPED");
             }
-            let epoch = service.emergency.generation();
+            #[cfg(test)]
+            if let Some((entered, resume)) = service.authorize_actuation_gate.lock().unwrap().take()
+            {
+                entered.send(()).unwrap();
+                resume.recv_timeout(wire::IO_TIMEOUT).unwrap();
+            }
             if !service
                 .state
                 .lock()
@@ -754,7 +790,8 @@ fn control(
             {
                 return Err("SESSION_UNAVAILABLE");
             }
-            if service.emergency.generation() != epoch {
+            let (after_generation, after_stopped) = service.emergency.snapshot();
+            if after_generation != epoch || after_stopped {
                 return Err("EMERGENCY_STOPPED");
             }
             Ok(json!({ "actuationAuthorized": true }))
@@ -787,9 +824,35 @@ fn clear_emergency_stop(service: &Service) -> Result<Value, &'static str> {
     if !service.emergency.monitor_healthy() {
         return Err("EMERGENCY_MONITOR_UNAVAILABLE");
     }
-    let generation = service.emergency.generation();
-    if !service.emergency.is_stopped() {
+    let (generation, stopped) = service.emergency.snapshot();
+    if !stopped {
         // Idempotent: nothing to clear, nothing to revoke — nothing happened.
+        return Ok(json!({ "emergencyStopped": false }));
+    }
+
+    // Review fix (round 3, finding 3): serializes the two destructive phases below
+    // across concurrent (or merely overlapping) `clear_emergency_stop` calls. Without
+    // this, a second call targeting this SAME episode could finish its own lengthy
+    // phases AFTER a first call already rearmed it and a brand-new session was
+    // authorized and started actuating under the generation this episode shares —
+    // forcibly releasing that new session's backend state and revoking its fresh grant,
+    // even though this call's own final CAS below would correctly fail and report
+    // `RECOVERY_PENDING` for ITS target episode. A failed CAS does not undo side effects
+    // that already ran before it. Never acquired by `trigger_stop`, the monitor, or
+    // `spawn_emergency_cleanup` — the stop path itself must never be blocked by this.
+    let _rearm_guard = service.rearm_lock.lock().unwrap();
+    let (current_generation, still_stopped) = service.emergency.snapshot();
+    if current_generation != generation {
+        // A newer stop has already superseded the episode this call captured above —
+        // nothing below is safe to run against it. The caller should retry, which will
+        // naturally target the current episode instead.
+        return Err("RECOVERY_PENDING");
+    }
+    if !still_stopped {
+        // Another call already rearmed this exact episode while this one waited for the
+        // lock — whatever is running now belongs to whatever happened AFTER that rearm
+        // (quite possibly a brand-new, legitimate session), and must never be touched by
+        // this now-stale attempt.
         return Ok(json!({ "emergencyStopped": false }));
     }
 
@@ -1225,6 +1288,16 @@ where
     // authorization — nor may an emergency stop that happened in that same window leave
     // a stale-but-still-matching ticket looking valid. Both are refused identically,
     // exactly as if the request had never been authorized at all.
+    //
+    // Review fix (round 3, finding 3): `admit()` is called HERE, still inside the SAME
+    // lock acquisition that commits `begin_action`'s Pending entry — not after releasing
+    // it. The dedup table and the admitted counter must become consistent atomically
+    // with respect to any concurrent `clear_emergency_stop`: a version that released the
+    // lock first and called `admit()` afterward left a real (if narrow) window in which
+    // an action was already Pending in the dedup table but not yet reflected in
+    // `admitted_count()` — exactly the kind of uncounted gap `clear_emergency_stop`'s own
+    // Phase 1 exists to rule out.
+    let admission;
     {
         let mut state = service.state.lock().unwrap();
         if state.act_ticket_valid_at(sid, service.emergency.generation()) != Some(ticket) {
@@ -1235,19 +1308,21 @@ where
             .ok_or("SESSION_UNAVAILABLE")?;
         match cached_action_result(lookup) {
             Some(result) => return result,
-            None => state.begin_action(sid, client_action_id, hash)?,
+            None => {
+                state.begin_action(sid, client_action_id, hash)?;
+                // Drive 1.1c, review condition 2: covers this request from admission
+                // through to the WORKER thread's actual completion — not merely until
+                // `actuate()` itself returns. The timeout path below returns early while
+                // the worker keeps running; moving this into the worker's own closure
+                // (further down) means the count only drops once that thread genuinely
+                // finishes, which is exactly what `clear_emergency_stop` needs to trust
+                // before it will even attempt to confirm the backend is clear. Dropped
+                // immediately (via normal early-return scope exit) if we never get as
+                // far as spawning a worker at all.
+                admission = service.emergency.admit();
+            }
         }
     }
-
-    // Drive 1.1c, review condition 2: covers this request from admission through to the
-    // WORKER thread's actual completion — not merely until `actuate()` itself returns.
-    // The timeout path below returns early while the worker keeps running; moving this
-    // into the worker's own closure (further down) means the count only drops once that
-    // thread genuinely finishes, which is exactly what `clear_emergency_stop` needs to
-    // trust before it will even attempt to confirm the backend is clear. Dropped
-    // immediately (via normal early-return scope exit) if we never get as far as
-    // spawning a worker at all.
-    let admission = service.emergency.admit();
 
     let deadline = Instant::now() + wire::IO_TIMEOUT - Duration::from_millis(150);
 
@@ -2497,6 +2572,130 @@ mod tests {
             assert_eq!(service.state.lock().unwrap().act_ticket(&b), None);
         }
 
+        // Review fix (round 3, finding 3): a `clear_emergency_stop` call that was already
+        // queued (waiting on `rearm_lock`) when a FIRST call for the same episode already
+        // rearmed it and let a brand-new session authorize must, upon finally acquiring
+        // the lock, recognize the episode has moved on and back off completely — never
+        // redoing `revoke_all_act_grants` (which would strip the new session's fresh
+        // grant) or the backend release. Exercises the REAL `clear_emergency_stop`
+        // function and the real `rearm_lock`, not a simulation of the ordering.
+        #[test]
+        fn a_delayed_clear_never_revokes_a_grant_authorized_after_a_concurrent_rearm_already_succeeded()
+         {
+            let service = Service::new(Backend::Fixture, true);
+            service.emergency.mark_monitor_healthy();
+            service.emergency.trigger_stop();
+            let generation = service.emergency.generation();
+
+            // Stands in for a first `clear_emergency_stop` call already in its own
+            // critical section — real `clear_emergency_stop` would hold this exact lock
+            // for the same duration.
+            let guard = service.rearm_lock.lock().unwrap();
+
+            let (result, new_session) = thread::scope(|scope| {
+                let handle = scope.spawn(|| clear_emergency_stop(&service));
+
+                // Give the delayed call a real head start queuing on the lock, rather
+                // than racing to see which gets there first.
+                thread::sleep(Duration::from_millis(50));
+
+                // The "first call"'s own work: rearm, then a brand-new session
+                // authorizes — exactly what the delayed call must never undo.
+                service.state.lock().unwrap().revoke_all_act_grants();
+                assert!(service.emergency.try_clear(generation).is_ok());
+                let new_session = service.state.lock().unwrap().open(Role::Observer).unwrap();
+                let new_epoch = service.emergency.generation();
+                assert!(
+                    service
+                        .state
+                        .lock()
+                        .unwrap()
+                        .set_act_grant_at_epoch(&new_session, new_epoch)
+                );
+
+                drop(guard);
+                (handle.join().unwrap(), new_session)
+            });
+
+            assert_eq!(
+                result,
+                Ok(json!({ "emergencyStopped": false })),
+                "a delayed clear for an already-rearmed episode must report success without redoing anything"
+            );
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .act_ticket_valid_at(&new_session, service.emergency.generation())
+                    .is_some(),
+                "the delayed clear must never revoke a grant authorized AFTER its own episode was already rearmed"
+            );
+        }
+
+        // Review fix (round 3, finding 3): `admit()` must be committed inside the SAME
+        // lock acquisition as `begin_action`'s Pending entry — proves there is no window
+        // in which one is externally observable without the other (an earlier version
+        // called `admit()` only after releasing the lock, leaving exactly such a gap).
+        #[test]
+        fn admission_count_and_the_dedup_pending_entry_become_observable_together() {
+            let service = Service::new(Backend::Fixture, true);
+            *service.force_actuation_reachable.lock().unwrap() = true;
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            let epoch = service.emergency.generation();
+            assert!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .set_act_grant_at_epoch(&id, epoch)
+            );
+            let ticket = service.state.lock().unwrap().act_ticket(&id).unwrap();
+            let (stream, _peer) = UnixStream::pair().unwrap();
+
+            let (release_worker, wait_for_release) = std::sync::mpsc::channel::<()>();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    actuate(
+                        &service,
+                        &id,
+                        &stream,
+                        ActionRequest {
+                            ticket,
+                            client_action_id: "a1",
+                            hash: 1,
+                            anchor_frame_id: None,
+                        },
+                        move |_backend, _cancel| {
+                            let _ = wait_for_release.recv();
+                            Ok(())
+                        },
+                    )
+                });
+
+                let admitted_deadline = Instant::now() + Duration::from_secs(1);
+                while service.emergency.admitted_count() == 0 && Instant::now() < admitted_deadline
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    service.emergency.admitted_count(),
+                    1,
+                    "sanity: admission must have happened"
+                );
+
+                let lookup = service.state.lock().unwrap().action_lookup(&id, "a1", 1);
+                assert!(
+                    matches!(lookup, Some(ActionLookup::InFlight)),
+                    "the dedup table must already show this action in flight the instant \
+                     admission is externally observable — never one without the other"
+                );
+
+                release_worker.send(()).unwrap();
+                worker.join().unwrap().unwrap();
+            });
+        }
+
         // Review condition 1: capabilities must reflect invalidation THE INSTANT a stop
         // happens — not only after a later rearm gets around to revoking the grant in
         // `State`. `revoke_all_act_grants` only ever runs inside `clear_emergency_stop`;
@@ -2596,6 +2795,80 @@ mod tests {
                 service.state.lock().unwrap().act_ticket(&id),
                 None,
                 "a refused authorize_actuation must never leave a grant behind at all"
+            );
+        }
+
+        // Review fix (round 3, finding 2): exercises the REAL `authorize_actuation`
+        // control op (not a direct `State` manipulation) with a stop landing in the exact
+        // window the old two-separate-reads version left open — between observing
+        // "not stopped" and committing the grant. A coherent snapshot must close this:
+        // the post-commit re-check must catch it even though the generation value alone
+        // (captured by the OLD, buggy code as `epoch` before the stop) would otherwise
+        // have looked self-consistent.
+        #[test]
+        fn authorize_actuation_never_survives_a_stop_landing_between_its_snapshot_and_its_commit() {
+            let service = Service::new(Backend::Fixture, true);
+            let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+            let epoch_before = service.emergency.generation();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            *service.authorize_actuation_gate.lock().unwrap() = Some((entered_tx, resume_rx));
+
+            let result = thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    control(
+                        &service,
+                        Role::Control,
+                        Some("authorize_actuation"),
+                        &json!({ "sessionId": id }),
+                    )
+                });
+
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("authorize_actuation must reach its gate before committing");
+                // The real stop seam — the same one the monitor itself uses — fired here,
+                // squarely inside the window the old code left unguarded.
+                let new_generation = service.emergency.trigger_stop();
+                assert_ne!(new_generation, epoch_before);
+
+                resume_tx.send(()).unwrap();
+                handle.join().unwrap()
+            });
+
+            assert_eq!(
+                result,
+                Err("EMERGENCY_STOPPED"),
+                "a stop landing between the snapshot and the commit must never be reported \
+                 as a successful authorization"
+            );
+            assert_eq!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .act_ticket_valid_at(&id, service.emergency.generation()),
+                None,
+                "the grant minted under the pre-stop epoch must never read as valid at the \
+                 post-stop generation"
+            );
+
+            // The race must not survive a subsequent rearm either: a same-generation
+            // clear must never retroactively make this stale grant valid again.
+            service.emergency.mark_monitor_healthy();
+            assert!(
+                clear_emergency_stop(&service).is_ok(),
+                "sanity: the monitor is healthy and nothing is admitted, so the rearm itself \
+                 must succeed"
+            );
+            assert_eq!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .act_ticket_valid_at(&id, service.emergency.generation()),
+                None,
+                "an authorization racing a stop must never surface as valid again after a rearm"
             );
         }
 
