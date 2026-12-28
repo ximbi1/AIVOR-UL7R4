@@ -2317,6 +2317,50 @@ mod xvfb_tests {
                 .unwrap();
         }
 
+        // Review fix (round 3): captures a single keycode's EXACT original row — its
+        // width (`keysyms_per_keycode`) AND every one of its keysyms, never assumed to
+        // be 1 — and restores it on `Drop`, which Rust runs during an unwinding panic
+        // from a failed `assert!`/`assert_eq!` just as reliably as on a normal return.
+        // Without this, a test that remaps a keycode and then panics on its own
+        // assertion would leave the live keymap permanently corrupted for every Xvfb
+        // test that runs afterward in the same process.
+        struct RestoreKeycodeRow<'c> {
+            conn: &'c RustConnection,
+            keycode: u8,
+            original_per: u8,
+            original_keysyms: Vec<u32>,
+        }
+
+        impl<'c> RestoreKeycodeRow<'c> {
+            fn capture(conn: &'c RustConnection, keycode: u8) -> Self {
+                let reply = conn
+                    .get_keyboard_mapping(keycode, 1)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                Self {
+                    conn,
+                    keycode,
+                    original_per: reply.keysyms_per_keycode,
+                    original_keysyms: reply.keysyms,
+                }
+            }
+        }
+
+        impl Drop for RestoreKeycodeRow<'_> {
+            fn drop(&mut self) {
+                let Ok(cookie) = self.conn.change_keyboard_mapping(
+                    1,
+                    self.keycode,
+                    self.original_per,
+                    &self.original_keysyms,
+                ) else {
+                    return;
+                };
+                let _ = cookie.check();
+            }
+        }
+
         #[test]
         fn a_mixed_case_string_is_typed_and_the_application_observes_the_exact_content() {
             let Some(display) = xvfb_ready() else {
@@ -2775,6 +2819,10 @@ mod xvfb_tests {
                 .expect("the first character ('a') must land before this timeout");
 
             let (state_conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+            // Captures the EXACT original row (width and every keysym) and restores it
+            // on `Drop` — including if any assertion below panics — rather than a
+            // manual restore that a panic would skip entirely.
+            let restore = RestoreKeycodeRow::capture(&state_conn, z_code);
             state_conn
                 .change_keyboard_mapping(1, z_code, 2, &[u32::from(b'y'), u32::from(b'z')])
                 .unwrap()
@@ -2797,13 +2845,7 @@ mod xvfb_tests {
             assert!(x11.held.is_empty());
             assert_eq!(fixture.next_text(), "a");
 
-            // Restore the original mapping so no other test sharing this Xvfb display is
-            // affected.
-            x11.conn
-                .change_keyboard_mapping(1, z_code, 1, &[u32::from(b'z')])
-                .unwrap()
-                .check()
-                .unwrap();
+            drop(restore);
         }
 
         // Review: `MAX_TYPE_LEN` is only useful if it actually fits `actuate()`'s fixed

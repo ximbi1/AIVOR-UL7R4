@@ -491,17 +491,67 @@ modificadores irrelevantes para la resolución de texto.
   `AIVOR_CLI/` ni Runtime 2.2 — ambas correcciones son estrictamente internas a
   `keysyms.rs`/`capture/x11.rs`.
 
+## Tercera ronda de correcciones tras revisión del PR #6 (antes de mergear)
+
+Dos ajustes localizados sobre el commit `6bdc603`, sin ampliar el alcance de 1.2b.
+
+### 1. `GetModifierMapping` pasa a formar parte de la instantánea revalidada
+
+La detección de cambio de keymap (ronda 2) comparaba keysyms, y la verificación de
+`Shift_L` (también ronda 2) consultaba `GetModifierMapping` por separado, en el momento
+de resolver — pero esa segunda consulta nunca se repetía junto al resto de
+comprobaciones antes de cada `Press`. Un cambio de asignación de modificadores
+(`SetModifierMapping`) a mitad de escritura, que reasignara qué keycode es Shift sin
+tocar ni un solo keysym, habría pasado completamente inadvertido. `KeymapSnapshot` ahora
+incluye también `modifier_keycodes` (la lista cruda de `GetModifierMapping`), capturada
+en la MISMA lectura coherente que ya tomaba los keysyms; `keymap_matches_live` (ya usada
+por `type_press` antes de cada `Press`) compara ambos campos a la vez, así que un cambio
+de asignación de modificadores se detiene y se clasifica exactamente igual que un
+cambio de keysyms. `keycode_is_shift_modifier` pasó de ser una función con conexión
+propia a un método de `KeymapSnapshot` que opera sobre sus propios datos ya capturados —
+una sola lectura coherente para keysyms y modificadores, no dos. Presupuesto de 64
+caracteres revalidado sin cambios de comportamiento (la comprobación ya viajaba junto al
+resto en cada `Press`; ahora simplemente compara un campo más del mismo snapshot, sin
+ronda de red adicional). Sin ampliar `wire::IO_TIMEOUT`.
+
+### 2. Restauración segura ante pánico en las pruebas que remapean teclas
+
+Las regresiones de la ronda 2 que remapean `z` (detección de cambio de keymap) y
+`Shift_L` (verificación de modificador) restauraban el mapeo original con código manual
+al final de la prueba — si una aserción intermedia fallaba, el `panic!` saltaba
+directamente por encima de esa restauración, dejando el keymap real contaminado para
+cualquier otra prueba Xvfb que compartiera el mismo proceso después. Nuevo tipo
+`RestoreKeycodeRow` (duplicado localmente en `keysyms.rs` y `capture/x11.rs`, mismo
+patrón ya establecido para pequeños helpers de prueba como `set_focus`): captura la fila
+ORIGINAL completa de un keycode —su anchura (`keysyms_per_keycode`) y todos sus
+keysyms, nunca asumidos como 1— y la restaura en su `Drop`, que Rust ejecuta durante el
+unwind de un pánico exactamente igual que en un retorno normal. Ambas pruebas ahora usan
+este guard; ninguna otra prueba se tocó (la regresión de Drive 1.2a que también remapea
+`z`, de una ronda anterior ya revisada y mergeada, queda fuera de este ajuste).
+
+### Validación de esta ronda
+
+- Presupuesto de 64 caracteres revalidado: sigue completando muy por debajo del margen
+  de `actuate()`. Sin ampliar `wire::IO_TIMEOUT`.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- Regresión completa Rust + Xvfb (124 pruebas) + cliente real de AIVOR CLI (24 pruebas):
+  cero regresión sobre la ronda anterior.
+- Sin cambios de alcance, sin composición Unicode ni dead-keys, sin cambios en
+  `AIVOR_CLI/` ni Runtime 2.2 — ambos ajustes son estrictamente internos a
+  `keysyms.rs`/`capture/x11.rs` (el segundo, solo en código de pruebas).
+
 ## Archivos de esta entrega
 
 **Nuevo**: `tests/x11_type_fixture.py`.
 
-**Modificados**: `src/keysyms.rs` (`keysym_for_char`, `KeymapSnapshot`,
-`read_keymap_snapshot`, `lookup_in_snapshot`, `keyboard_state_is_supported`,
-`keymap_matches_live`, `keycode_is_shift_modifier`, `MAX_TYPE_LEN`, `resolve_text`,
-tests), `src/capture/x11.rs` (`act_type`, `type_press`, seam
-`arm_mid_type_gate`/`test_type_checkpoint`, `Fixture::next_text`, tests),
-`src/capture/mod.rs` (dispatch `Backend::act_type`), `src/server.rs` (`parse_text`,
-handler `act_type`, nuevos códigos de error `TEXT_UNSUPPORTED`/
+**Modificados**: `src/keysyms.rs` (`keysym_for_char`, `KeymapSnapshot` —ahora incluye
+`modifier_keycodes` y el método `keycode_is_shift_modifier`—, `read_keymap_snapshot`,
+`lookup_in_snapshot`, `keyboard_state_is_supported`, `keymap_matches_live`,
+`MAX_TYPE_LEN`, `resolve_text`, `RestoreKeycodeRow` en pruebas, tests),
+`src/capture/x11.rs` (`act_type`, `type_press`, seam
+`arm_mid_type_gate`/`test_type_checkpoint`, `Fixture::next_text`, `RestoreKeycodeRow`
+en pruebas, tests), `src/capture/mod.rs` (dispatch `Backend::act_type`), `src/server.rs`
+(`parse_text`, handler `act_type`, nuevos códigos de error `TEXT_UNSUPPORTED`/
 `KEYBOARD_STATE_UNSUPPORTED`/`KEYMAP_CHANGED`, tests), `docs/IPC-v1.md` (contrato
 normativo de `act_type`).
 
