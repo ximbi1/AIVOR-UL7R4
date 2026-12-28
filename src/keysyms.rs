@@ -7,7 +7,13 @@
 // ported from Freefall or any other third-party source line-for-line.
 use std::collections::HashSet;
 
-use x11rb::{connection::Connection, protocol::xproto::ConnectionExt as _};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        xkb::{self, ConnectionExt as _},
+        xproto::ConnectionExt as _,
+    },
+};
 
 // Standard X11 keysym values (X11/keysymdef.h) for the closed set of keys Drive 1.2a
 // admits. Deliberately excludes anything that would require implicit Shift synthesis to
@@ -123,6 +129,23 @@ fn is_known_global_shortcut(modifiers: &HashSet<String>, final_key: &str) -> boo
 
 pub const MAX_COMBO_LEN: usize = 4;
 
+/// Review fix (round 3, finding 1): normalizes a function-key name to its canonical
+/// spelling (`"f04"` → `"f4"`) so duplicate-detection and the global-shortcut denylist
+/// compare on the SAME representation `keysym_for_name` already treats as equivalent —
+/// without this, "f04" and "f4" would be silently treated as two different names
+/// everywhere except final keysym resolution. Anything that isn't a valid function-key
+/// spelling (including an out-of-range one like `"f13"`, left for `keysym_for_name` to
+/// reject later) passes through unchanged.
+fn canonical_key_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix('f')
+        && let Ok(n) = rest.parse::<u32>()
+        && (1..=12).contains(&n)
+    {
+        return format!("f{n}");
+    }
+    name.to_string()
+}
+
 /// The shape/name-level half of `resolve_combo`'s validation — everything that needs
 /// NO connection to check: length, duplicate names, "modifiers then exactly one
 /// non-modifier final key", and the known-global-shortcut denylist. Extracted
@@ -137,7 +160,12 @@ fn validate_combo_shape(keys: &[String]) -> Result<Vec<String>, &'static str> {
     let mut seen_names = HashSet::new();
     let mut lowered = Vec::with_capacity(keys.len());
     for key in keys {
-        let name = key.to_ascii_lowercase();
+        // Review fix (round 3, finding 1): canonicalized BEFORE duplicate-checking and
+        // the denylist comparison below — "f04" and "f4" name the exact same key, but a
+        // literal string compare (as the denylist table and the duplicate-name check
+        // both do) would treat them as different, letting a non-canonical spelling
+        // silently evade a denylisted entry like `alt+f4`.
+        let name = canonical_key_name(&key.to_ascii_lowercase());
         if !seen_names.insert(name.clone()) {
             return Err("COMBINATION_UNSUPPORTED");
         }
@@ -224,6 +252,17 @@ pub fn keycode_for_keysym<C: Connection>(conn: &C, keysym: u32) -> Option<u8> {
 /// in any real layout, so this stricter variant exists solely for Drive's keyboard
 /// actuation path, not as a replacement for the monitor's own lookup.
 pub fn keycode_for_unshifted_keysym<C: Connection>(conn: &C, keysym: u32) -> Option<u8> {
+    // Review fix (round 3, finding 2): row[0] of `GetKeyboardMapping` is always the
+    // BASE group's level-0 symbol for that keycode — it is NOT necessarily what the
+    // CURRENTLY ACTIVE XKB group produces. A second layout (e.g. a different language)
+    // selected via a group switch is separate runtime state that `GetKeyboardMapping`
+    // itself never reflects; trusting row[0] while a non-base group is active could
+    // silently resolve to the WRONG physical key. Full multi-layout/group synthesis is
+    // out of scope for Drive 1.2a — if the active group can't be confirmed to be the
+    // base one, this fails closed rather than guess.
+    if active_group_is_base(conn) != Some(true) {
+        return None;
+    }
     let setup = conn.setup();
     let min = setup.min_keycode;
     let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
@@ -237,6 +276,21 @@ pub fn keycode_for_unshifted_keysym<C: Connection>(conn: &C, keysym: u32) -> Opt
         .chunks(per)
         .position(|row| row.first() == Some(&keysym))
         .map(|offset| min + offset as u8)
+}
+
+/// Confirms, via the XKB extension, that the CURRENTLY ACTIVE keyboard group is the
+/// base group (`Group::M1`) — the only group `keycode_for_unshifted_keysym`'s row[0]
+/// check is valid for. Returns `None` (never a guess) if the extension can't be
+/// negotiated or the state can't be queried — e.g. a server without XKB support — same
+/// fail-closed posture as every other ambiguity this module refuses to resolve.
+fn active_group_is_base<C: Connection>(conn: &C) -> Option<bool> {
+    conn.xkb_use_extension(1, 0).ok()?.reply().ok()?;
+    let state = conn
+        .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(state.group == xkb::Group::M1)
 }
 
 #[cfg(test)]
@@ -377,6 +431,40 @@ mod tests {
             "alt+f1 alone (no ctrl) is not the VT-switch combo"
         );
     }
+
+    // Review fix (round 3, finding 1): a non-canonical spelling of a denylisted
+    // function key must not evade the denylist — "f04" and "f4" name the same key.
+    #[test]
+    fn a_non_canonical_function_key_spelling_cannot_evade_the_global_shortcut_denylist() {
+        assert_eq!(
+            validate_combo_shape(&names(&["alt", "f04"])),
+            Err("COMBINATION_UNSUPPORTED"),
+            "alt+f04 must be rejected exactly like alt+f4"
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["ctrl", "alt", "f004"])),
+            Err("COMBINATION_UNSUPPORTED"),
+            "ctrl+alt+f004 must be rejected exactly like ctrl+alt+f4 (VT-switch range)"
+        );
+        // A non-canonical spelling of a key that ISN'T denylisted must still resolve to
+        // its canonical form, not be rejected outright.
+        assert_eq!(
+            validate_combo_shape(&names(&["ctrl", "f04"])),
+            Ok(names(&["ctrl", "f4"])),
+            "ctrl+f04 is not denylisted and must canonicalize to ctrl+f4"
+        );
+        assert_eq!(
+            canonical_key_name("f04"),
+            "f4",
+            "canonicalization must strip leading zeros"
+        );
+        assert_eq!(
+            canonical_key_name("f13"),
+            "f13",
+            "an out-of-range function-key-shaped name passes through unchanged, left for \
+             keysym_for_name to reject"
+        );
+    }
 }
 
 // Review fix (round 2, finding 1): real Xvfb regression proving `resolve_combo` rejects
@@ -451,6 +539,34 @@ mod xvfb_tests {
             resolve_combo(&conn, &["z".to_string()]),
             Ok(vec![keycode]),
             "sanity: restored, 'z' resolves normally again"
+        );
+    }
+
+    // Review fix (round 3, finding 2): `keycode_for_unshifted_keysym` now refuses to
+    // resolve anything unless the XKB extension confirms the BASE group is the one
+    // currently active — row[0] of `get_keyboard_mapping` is only guaranteed to be the
+    // base group's symbol, not necessarily what a bare keypress produces right now.
+    // Xvfb's default session never activates a non-base group, so this is a sanity
+    // check that the new precondition doesn't break the happy path every other
+    // `act_key` Xvfb test already depends on. Reliably forcing a non-base active group
+    // (e.g. a second XKB layout actually switched in) isn't reproducible under Xvfb in
+    // this environment, so the negative path is covered only by unit reasoning plus the
+    // existing non-base-keymap-position regression above, not a dedicated Xvfb test.
+    #[test]
+    fn active_group_is_base_under_xvfb_s_default_single_layout_session() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!(
+                "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see docs/VISION-3.md)"
+            );
+            return;
+        };
+        let (conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+
+        assert_eq!(
+            active_group_is_base(&conn),
+            Some(true),
+            "Xvfb's default session has no layout switch active, so the base group must \
+             report as active"
         );
     }
 }

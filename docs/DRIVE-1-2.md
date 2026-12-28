@@ -206,6 +206,65 @@ cambios respecto a la primera versión de este documento.
 - Sin cambios de alcance, sin rediseño — las cuatro correcciones son estrictamente
   internas a `act_key` y `keysyms.rs`.
 
+## Tercera ronda de correcciones tras revisión del PR #5 (antes de mergear)
+
+Dos precisiones localizadas sobre el commit `c86a33f`, sin ampliar el alcance de 1.2a
+ni implementar síntesis de layouts o escritura de texto.
+
+### 1. Canonicalización de nombres de teclas de función antes de la denylist
+
+El parser de nombres de tecla ya admitía `f04` como equivalente de `f4` (la resolución a
+keysym tolera ceros a la izquierda), pero la comparación contra la lista de atajos
+globales excluidos (`is_known_global_shortcut`, incluido el rango Ctrl+Alt+F1–F12) se
+hacía sobre el nombre literal recibido, no sobre su forma canónica — un nombre no
+canónico como `f04` podía evadir la exclusión de `alt+f4` o del rango de cambio de
+consola virtual mientras resolvía exactamente al mismo keysym. Nueva función
+`canonical_key_name`, aplicada dentro de `validate_combo_shape` **antes** de la
+comprobación de duplicados y de la denylist (no solo antes de la resolución a keysym),
+de modo que la deduplicación, el rechazo de modificador-como-tecla-final y la exclusión
+de atajos globales operan todas sobre el nombre ya normalizado. Nueva regresión unitaria
+pura (`a_non_canonical_function_key_spelling_cannot_evade_the_global_shortcut_denylist`):
+`alt+f04` se rechaza igual que `alt+f4`; `ctrl+alt+f004` se rechaza igual que el rango de
+cambio de consola; `ctrl+f04` (combinación no excluida) se acepta y canonicaliza
+correctamente a `ctrl+f4`; `canonical_key_name` normaliza `f04`→`f4` y deja `f13` sin
+tocar (fuera del rango 1–12, para que `keysym_for_name` lo rechace como siempre).
+
+### 2. Precondición de grupo de teclado activo
+
+`get_keyboard_mapping` devuelve, para cada tecla, una fila de keysyms indexada por
+posición de **grupo** y de **nivel de modificador** — la posición `row[0]` corresponde al
+símbolo del grupo **base** (índice 0) del keymap, no necesariamente al grupo
+**actualmente activo** en la sesión (p. ej. tras un cambio de distribución de teclado en
+tiempo de ejecución). `keycode_for_unshifted_keysym` asumía implícitamente que ambos
+coinciden siempre; si no coincidieran, podría resolver un keycode que, pulsado sin
+modificadores en el estado real del teclado, produce un símbolo distinto al solicitado —
+exactamente el tipo de ambigüedad que esta función existe para evitar. Nueva función
+`active_group_is_base`, que consulta la extensión XKB (`xkb_use_extension` +
+`xkb_get_state`) y compara el grupo efectivo actual contra `xkb::Group::M1` (grupo base).
+`keycode_for_unshifted_keysym` ahora exige esta precondición antes de intentar cualquier
+resolución; si la consulta XKB falla o el grupo activo no es el base, se rechaza con
+`None` (y por tanto `resolve_combo` con `COMBINATION_UNSUPPORTED`) en vez de arriesgar una
+resolución incorrecta. No se implementa síntesis de cambio de grupo ni de layouts — fuera
+de alcance, como el resto de 1.2b. Nueva regresión Xvfb (`keysyms::xvfb_tests`) que
+confirma el camino feliz: bajo la sesión Xvfb por defecto, de una única distribución sin
+ningún cambio de grupo activo, `active_group_is_base` devuelve `Some(true)`, probando que
+la nueva precondición no rompe ninguno de los casos ya cubiertos por el resto de la suite
+`act_key_tests`. Forzar de forma fiable un grupo activo no-base (un segundo layout XKB
+realmente conmutado) no es reproducible en este entorno Xvfb, así que el camino negativo
+queda cubierto solo por el razonamiento de la implementación y por la regresión ya
+existente de la ronda anterior (keysym disponible únicamente en una posición no base),
+no por una prueba Xvfb dedicada — documentado aquí honestamente en vez de simular una
+cobertura que no existe.
+
+### Validación de esta ronda
+
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- Regresión completa Rust + Xvfb + cliente real de AIVOR CLI (24 pruebas): cero
+  regresión sobre la ronda anterior.
+- Sin cambios de alcance, sin rediseño — ambas correcciones son estrictamente internas
+  a `keysyms.rs` (más la activación del feature `xkb` de `x11rb` en `Cargo.toml`,
+  necesaria para la nueva consulta de grupo activo).
+
 ## Archivos de esta entrega
 
 **Nuevo**: `src/keysyms.rs`, `tests/x11_key_fixture.py`, este documento.
