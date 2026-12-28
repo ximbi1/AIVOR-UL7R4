@@ -425,18 +425,85 @@ simulado:**
   (`--test-threads=1`, 121 pruebas), y las 24 pruebas reales de AIVOR CLI — cero
   regresión sobre Drive 1.2a.
 
+## Segunda ronda de correcciones tras revisión del PR #6 (antes de mergear)
+
+Dos correcciones localizadas sobre el commit `83b0437`, sin ampliar el alcance de 1.2b.
+
+### 1. Detección de cambios de keymap durante `act_type`, no solo del estado XKB
+
+`resolve_text` capturaba el keymap una única vez (correcto), pero `type_press` solo
+revalidaba el estado XKB (grupo activo + modificadores bloqueados/enganchados) antes de
+cada `Press` — nunca si el propio KEYMAP había cambiado mediante
+`ChangeKeyboardMapping` entre dos caracteres, incluso con el grupo y el estado de
+bloqueo exactamente iguales. En ese caso, cada keycode ya resuelto podía dejar de
+significar lo que significaba cuando se resolvió, sin que ninguna comprobación existente
+lo detectara. `resolve_text` ahora devuelve también la instantánea (`KeymapSnapshot`)
+que usó, y `type_press` la compara contra una lectura fresca del keymap
+(`keysyms::keymap_matches_live`) inmediatamente antes de cada `Press`, exactamente con
+la misma disciplina que ya aplica a foco, entrada ajena y estado XKB. Un cambio
+detectado detiene el envío de caracteres restantes y se clasifica con el mismo
+`any_press_sent` acumulativo de la primera ronda — nuevo código de error
+`KEYMAP_CHANGED`. Nueva regresión Xvfb real que remapea un keycode NO relacionado con
+los caracteres en curso (`z`, mientras se escribe `"ab"`) a mitad de cadena, mediante el
+seam `arm_mid_type_gate` ya existente, y restaura el keymap original al terminar —
+demuestra que la comprobación compara el keymap completo, no solo lo que el carácter en
+curso necesitaba.
+
+### 2. Verificación directa y real de `Shift_L`
+
+La resolución de `shift_keycode` encontraba `Shift_L` en el keymap pero descartaba el
+booleano `needs_shift` que la propia búsqueda devuelve — si `Shift_L` solo estuviera
+disponible en el nivel 1 de su propia tecla (producirlo exigiría ya tener Shift
+pulsado, circular), se aceptaba igualmente. Además, una coincidencia de KEYSYM por sí
+sola nunca prueba que el servidor X trate esa tecla como el modificador Shift de
+verdad. Ahora se exige explícitamente: (a) `Shift_L` resuelve en el **nivel 0** de su
+fila, nunca el 1; y (b) el keycode resuelto está confirmado, vía `GetModifierMapping`,
+como perteneciente al grupo de modificador `Shift` del servidor — nueva función
+`keycode_is_shift_modifier`. Cualquiera de las dos condiciones que falle rechaza la
+cadena entera (`TEXT_UNSUPPORTED`) antes de enviar nada. Nuevas regresiones Xvfb:
+`keycode_is_shift_modifier` confirma la tecla Shift real y rechaza una tecla ordinaria;
+y un remapeo real que mueve `Shift_L` al nivel 1 de su propia tecla confirma que
+`resolve_text` lo rechaza en vez de arriesgarse, restaurando el mapeo original después.
+
+### Limitación documentada: Bloq Num
+
+`keyboard_state_is_supported` rechaza cualquier modificador bloqueado o enganchado sin
+distinguir cuál — esto incluye Bloq Num, que muchos teclados reales activan por defecto
+al arrancar y que no tiene ninguna relación con qué nivel produce una letra o símbolo.
+No existe una forma fiable, a nivel de protocolo, de distinguir "un bloqueo que importa
+para la resolución de texto" de "uno que no" sin introducir suposiciones específicas
+sobre nombres de modificadores concretos — exactamente el tipo de suposición que este
+módulo evita deliberadamente en el resto de su diseño (ver `keysym_for_char`). Se
+mantiene, por ahora, el comportamiento conservador: `act_type` se rehúsa con
+`KEYBOARD_STATE_UNSUPPORTED` mientras Bloq Num esté activo, sin modificar nunca el
+estado del usuario para evitarlo. Revisar en una futura entrega si conviene distinguir
+modificadores irrelevantes para la resolución de texto.
+
+### Validación de esta ronda
+
+- Presupuesto de 64 caracteres revalidado tras ambos cambios (comprobaciones
+  adicionales por `Press`): sigue completando muy por debajo del margen de `actuate()`.
+  Sin ampliar `wire::IO_TIMEOUT`.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- Regresión completa Rust + Xvfb (124 pruebas) + cliente real de AIVOR CLI (24 pruebas):
+  cero regresión sobre la primera versión de esta entrega.
+- Sin cambios de alcance, sin composición Unicode ni dead-keys, sin cambios en
+  `AIVOR_CLI/` ni Runtime 2.2 — ambas correcciones son estrictamente internas a
+  `keysyms.rs`/`capture/x11.rs`.
+
 ## Archivos de esta entrega
 
 **Nuevo**: `tests/x11_type_fixture.py`.
 
 **Modificados**: `src/keysyms.rs` (`keysym_for_char`, `KeymapSnapshot`,
 `read_keymap_snapshot`, `lookup_in_snapshot`, `keyboard_state_is_supported`,
-`MAX_TYPE_LEN`, `resolve_text`, tests), `src/capture/x11.rs` (`act_type`, `type_press`,
-seam `arm_mid_type_gate`/`test_type_checkpoint`, `Fixture::next_text`, tests),
+`keymap_matches_live`, `keycode_is_shift_modifier`, `MAX_TYPE_LEN`, `resolve_text`,
+tests), `src/capture/x11.rs` (`act_type`, `type_press`, seam
+`arm_mid_type_gate`/`test_type_checkpoint`, `Fixture::next_text`, tests),
 `src/capture/mod.rs` (dispatch `Backend::act_type`), `src/server.rs` (`parse_text`,
 handler `act_type`, nuevos códigos de error `TEXT_UNSUPPORTED`/
-`KEYBOARD_STATE_UNSUPPORTED`, tests), `docs/IPC-v1.md` (contrato normativo de
-`act_type`).
+`KEYBOARD_STATE_UNSUPPORTED`/`KEYMAP_CHANGED`, tests), `docs/IPC-v1.md` (contrato
+normativo de `act_type`).
 
 **Sin tocar**: cualquier fichero de `AIVOR_CLI/`, cualquier fichero de Runtime 2.2,
 `src/emergency.rs` (ya cubre `held` de forma agnóstica al tipo), el mecanismo de

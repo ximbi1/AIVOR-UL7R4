@@ -572,6 +572,15 @@ fn failure(id: &Value, session_id: Option<&str>, code: &str) -> Value {
              be trusted for text typing.",
             true,
         ),
+        // Drive 1.2b: the live keymap no longer matches the one the whole string was
+        // resolved against — a `ChangeKeyboardMapping` landed mid-string even though the
+        // XKB group and lock state are unchanged. Never repaired or re-resolved
+        // automatically; retryable once the keymap settles.
+        "KEYMAP_CHANGED" => (
+            "The keyboard mapping changed while typing; the remaining characters were \
+             never sent.",
+            true,
+        ),
         "ACTION_UNCERTAIN" => (
             "The action was interrupted after it may have taken effect; its outcome is unknown.",
             false,

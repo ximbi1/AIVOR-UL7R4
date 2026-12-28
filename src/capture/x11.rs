@@ -1201,8 +1201,11 @@ impl X11 {
         let root = self.geometry().map_err(|_| "TARGET_CHANGED")?.root;
 
         // Review condition 3: the WHOLE string is resolved against a single coherent
-        // keymap/state reading before any physical event may be sent for it.
-        let (shift_keycode, resolved) = crate::keysyms::resolve_text(&self.conn, text)?;
+        // keymap/state reading before any physical event may be sent for it. `snapshot`
+        // is kept so every subsequent Press can confirm the live keymap hasn't changed
+        // since (review finding: the XKB group/lock-state check alone never catches a
+        // `ChangeKeyboardMapping` mid-string).
+        let (snapshot, shift_keycode, resolved) = crate::keysyms::resolve_text(&self.conn, text)?;
 
         if cancel() {
             return Err("ACTION_CANCELLED".into());
@@ -1241,7 +1244,7 @@ impl X11 {
                         break;
                     }
                 };
-                match self.type_press(shift_code, owner, root, cancel, any_press_sent) {
+                match self.type_press(shift_code, owner, root, cancel, any_press_sent, &snapshot) {
                     Ok(()) => any_press_sent = true,
                     Err(err) => {
                         press_error = Some(err);
@@ -1249,7 +1252,7 @@ impl X11 {
                     }
                 }
             }
-            match self.type_press(code, owner, root, cancel, any_press_sent) {
+            match self.type_press(code, owner, root, cancel, any_press_sent, &snapshot) {
                 Ok(()) => any_press_sent = true,
                 Err(err) => {
                     press_error = Some(err);
@@ -1290,12 +1293,13 @@ impl X11 {
     }
 
     // Shared by `act_type`'s per-character loop: revalidates cancellation, focus,
-    // foreign input, and keyboard state (review conditions 2 and 3) immediately before
-    // THIS specific Press — called once for Shift and once for the character key, never
-    // just once per character — then pushes, sends, and confirms it. `physical_effect`
-    // on any failure BEFORE the push reflects the operation's cumulative
-    // `any_press_sent` (review condition 1), not just this character; a failure on the
-    // send itself (or anything after the push) is always `physical_effect: true`.
+    // foreign input, keyboard state, and the keymap itself (review conditions 2 and 3)
+    // immediately before THIS specific Press — called once for Shift and once for the
+    // character key, never just once per character — then pushes, sends, and confirms
+    // it. `physical_effect` on any failure BEFORE the push reflects the operation's
+    // cumulative `any_press_sent` (review condition 1), not just this character; a
+    // failure on the send itself (or anything after the push) is always
+    // `physical_effect: true`.
     fn type_press(
         &mut self,
         code: u8,
@@ -1303,6 +1307,7 @@ impl X11 {
         root: u32,
         cancel: &dyn Fn() -> bool,
         any_press_sent: bool,
+        snapshot: &crate::keysyms::KeymapSnapshot,
     ) -> Result<(), ActuationFailure> {
         if cancel() {
             return Err(ActuationFailure {
@@ -1346,6 +1351,17 @@ impl X11 {
         if crate::keysyms::keyboard_state_is_supported(&self.conn) != Some(true) {
             return Err(ActuationFailure {
                 code: "KEYBOARD_STATE_UNSUPPORTED",
+                physical_effect: any_press_sent,
+            });
+        }
+        // Review fix: the XKB group/lock-state check above does not catch a keymap
+        // CONTENT change (`ChangeKeyboardMapping`) with the group and lock state both
+        // left unchanged — every keycode `resolve_text` already resolved would silently
+        // stop meaning what it meant. Re-reads the live keymap and compares it against
+        // the exact snapshot resolution used, immediately before every Press.
+        if crate::keysyms::keymap_matches_live(&self.conn, snapshot) != Some(true) {
+            return Err(ActuationFailure {
+                code: "KEYMAP_CHANGED",
                 physical_effect: any_press_sent,
             });
         }
@@ -2724,6 +2740,70 @@ mod xvfb_tests {
             assert_eq!(fixture.next_text(), "a");
 
             toggle_caps_lock(&x11.conn, x11.root);
+        }
+
+        // Review fix: the XKB group/lock-state check alone does not catch a keymap
+        // CONTENT change (`ChangeKeyboardMapping`) mid-string — the active group and
+        // lock state are both left unchanged here, only the mapping itself moves, on an
+        // UNRELATED keycode ('z', never 'a' or 'b', the characters actually being
+        // typed) — proving the detection compares the whole live keymap against the
+        // exact snapshot `resolve_text` used, not just the group/lock state it was
+        // already revalidating.
+        #[test]
+        fn a_keymap_content_change_mid_string_stops_further_characters_even_with_group_and_lock_state_unchanged()
+         {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            let z_code = crate::keysyms::keycode_for_keysym(&x11.conn, u32::from(b'z'))
+                .expect("the real keymap must be able to produce 'z'");
+
+            let (proceed, arrived) = x11.arm_mid_type_gate();
+            let handle = thread::spawn(move || {
+                let result = x11.act_type("ab", "owner-a", &|| false);
+                (result, x11)
+            });
+
+            arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first character ('a') must land before this timeout");
+
+            let (state_conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+            state_conn
+                .change_keyboard_mapping(1, z_code, 2, &[u32::from(b'y'), u32::from(b'z')])
+                .unwrap()
+                .check()
+                .unwrap();
+
+            proceed.send(()).unwrap();
+            let (result, x11) = handle.join().unwrap();
+
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "KEYMAP_CHANGED",
+                    physical_effect: true,
+                }),
+                "the second character must never be pressed once the live keymap diverged \
+                 from the one resolution used, but the first one's own physical effect \
+                 must still be reported"
+            );
+            assert!(x11.held.is_empty());
+            assert_eq!(fixture.next_text(), "a");
+
+            // Restore the original mapping so no other test sharing this Xvfb display is
+            // affected.
+            x11.conn
+                .change_keyboard_mapping(1, z_code, 1, &[u32::from(b'z')])
+                .unwrap()
+                .check()
+                .unwrap();
         }
 
         // Review: `MAX_TYPE_LEN` is only useful if it actually fits `actuate()`'s fixed
