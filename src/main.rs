@@ -4,6 +4,7 @@ compile_error!("Aivor Vision v1 requires Linux");
 mod capture;
 mod emergency;
 mod fixture;
+mod keysyms;
 mod server;
 mod state;
 mod wire;

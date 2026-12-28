@@ -547,6 +547,16 @@ fn failure(id: &Value, session_id: Option<&str>, code: &str) -> Value {
             "This clientActionId was already used with different parameters.",
             false,
         ),
+        // Drive 1.2a: the input focus could not be verified as the bound window (or a
+        // descendant of it) with confidence — never sent "just in case".
+        "FOCUS_UNVERIFIABLE" => (
+            "The input focus could not be verified as the authorized window.",
+            false,
+        ),
+        // Drive 1.2a: the requested key combination is rejected before any physical
+        // event is sent — malformed shape, duplicate/unknown/ambiguous keys, or a known
+        // global desktop shortcut excluded from this build. Never retryable as-is.
+        "COMBINATION_UNSUPPORTED" => ("This key combination is not supported.", false),
         "ACTION_UNCERTAIN" => (
             "The action was interrupted after it may have taken effect; its outcome is unknown.",
             false,
@@ -701,6 +711,12 @@ fn run_session(
             }
             Some("act_release_all") if object(params, &[]) => {
                 let result = act_release_all(service, sid);
+                reply(socket, &id, sid, result)?;
+            }
+            // Drive 1.2a: pulsación de una combinación de teclas — same gates as
+            // act_move/act_click (see the comment above), same dedup/ticket machinery.
+            Some("act_key") if object(params, &["frameId", "keys", "clientActionId"]) => {
+                let result = act_key(service, sid, socket, params);
                 reply(socket, &id, sid, result)?;
             }
             _ => reply(socket, &id, sid, Err("BAD_REQUEST"))?,
@@ -1215,6 +1231,26 @@ fn parse_point(params: &Value) -> Result<[i64; 2], &'static str> {
     Ok([x, y])
 }
 
+// Drive 1.2a: wire-level shape only (a JSON array of 1-4 strings, each within a sane
+// length) — `BAD_REQUEST` for anything else. Whether the NAMES themselves are known,
+// well-formed as a combination, and resolvable under the current keymap is
+// `keysyms::resolve_combo`'s job, reported as `COMBINATION_UNSUPPORTED`, never this.
+fn parse_keys(params: &Value) -> Result<Vec<String>, &'static str> {
+    let array = params["keys"].as_array().ok_or("BAD_REQUEST")?;
+    if array.is_empty() || array.len() > crate::keysyms::MAX_COMBO_LEN {
+        return Err("BAD_REQUEST");
+    }
+    array
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 16)
+                .map(str::to_owned)
+                .ok_or("BAD_REQUEST")
+        })
+        .collect()
+}
+
 // The one piece of machinery act_move/act_click share: permission + dedup bookkeeping,
 // a worker thread that owns the backend lock for the duration of the action (serializing
 // physical events with capture and with each other, exactly like observe() already
@@ -1569,6 +1605,42 @@ fn act_click(
             anchor_frame_id: Some(fid),
         },
         move |backend, cancel| backend.act_click(target, button, &owner, cancel),
+    )
+}
+
+// Drive 1.2a: a key combination, anchored to `frameId` exactly like act_click/act_move
+// (so a stale/expired capture is caught the same way, via `frame_anchor`'s own
+// liveness check) — but, unlike them, the anchor's geometry itself is never used: a
+// keyboard action cares about input FOCUS (verified inside `X11::act_key`), not a
+// point in space. `frame_anchor`'s `(anchor_rect, frame_size)` are intentionally
+// discarded here.
+fn act_key(
+    service: &Service,
+    sid: &str,
+    socket: &UnixStream,
+    params: &Value,
+) -> Result<Value, &'static str> {
+    let ticket = require_actuation_ready(service, sid)?;
+    let fid = frame_id(params)?;
+    let keys = parse_keys(params)?;
+    let client_action_id = client_action_id(params)?;
+    let hash = params_hash(&["key", fid, &keys.join("+")]);
+    if let Some(cached) = peek_cached_action(service, sid, client_action_id, hash)? {
+        return cached;
+    }
+    let _ = frame_anchor(service, sid, fid)?;
+    let owner = sid.to_owned();
+    actuate(
+        service,
+        sid,
+        socket,
+        ActionRequest {
+            ticket,
+            client_action_id,
+            hash,
+            anchor_frame_id: Some(fid),
+        },
+        move |backend, cancel| backend.act_key(&keys, &owner, cancel),
     )
 }
 
@@ -1963,7 +2035,64 @@ mod tests {
             act_click(&service, &id, &stream, &click_params),
             Err("ACTUATION_UNSUPPORTED")
         );
+        let key_params =
+            json!({"frameId": opaque_frame_id(), "keys": ["ctrl", "c"], "clientActionId": "a3"});
+        assert_eq!(
+            act_key(&service, &id, &stream, &key_params),
+            Err("ACTUATION_UNSUPPORTED")
+        );
         assert_eq!(act_release_all(&service, &id), Err("ACTUATION_UNSUPPORTED"));
+    }
+
+    #[test]
+    fn act_key_requires_an_active_actuation_ticket() {
+        let service = Service::new(Backend::Fixture, true);
+        *service.force_actuation_reachable.lock().unwrap() = true;
+        let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+        // Deliberately no act_grant at all.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let params =
+            json!({"frameId": opaque_frame_id(), "keys": ["ctrl", "c"], "clientActionId": "a1"});
+        assert_eq!(
+            act_key(&service, &id, &stream, &params),
+            Err("ACTUATION_NOT_AUTHORIZED")
+        );
+    }
+
+    // Drive 1.2a: the wire-level shape check (`parse_keys`) runs AFTER
+    // `require_actuation_ready`, exactly like `parse_point`/`parse_button` for
+    // act_move/act_click — reached here via a granted, reachable session so the
+    // malformed `keys` array itself is what's being exercised.
+    #[test]
+    fn act_key_rejects_a_malformed_keys_array_at_the_wire_level() {
+        let service = Service::new(Backend::Fixture, true);
+        *service.force_actuation_reachable.lock().unwrap() = true;
+        let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+        assert!(service.state.lock().unwrap().set_act_grant(&id, true));
+        let (stream, _peer) = UnixStream::pair().unwrap();
+
+        let empty = json!({"frameId": opaque_frame_id(), "keys": [], "clientActionId": "a1"});
+        assert_eq!(act_key(&service, &id, &stream, &empty), Err("BAD_REQUEST"));
+
+        let too_many = json!({
+            "frameId": opaque_frame_id(),
+            "keys": ["ctrl", "alt", "shift", "super", "c"],
+            "clientActionId": "a2",
+        });
+        assert_eq!(
+            act_key(&service, &id, &stream, &too_many),
+            Err("BAD_REQUEST")
+        );
+
+        let not_strings = json!({
+            "frameId": opaque_frame_id(),
+            "keys": ["ctrl", 5],
+            "clientActionId": "a3",
+        });
+        assert_eq!(
+            act_key(&service, &id, &stream, &not_strings),
+            Err("BAD_REQUEST")
+        );
     }
 
     #[test]

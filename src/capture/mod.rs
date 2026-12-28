@@ -122,6 +122,22 @@ impl Backend {
         }
     }
 
+    // Drive 1.2a: presses and releases a combination of named keys against the bound
+    // window. See `X11::act_key`'s own doc comment for the full security design (focus
+    // verification before every press, self-aware foreign-input guard, validate-then-act
+    // for the whole combination).
+    pub fn act_key(
+        &mut self,
+        keys: &[String],
+        owner: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), ActuationFailure> {
+        match self {
+            Self::Fixture => Err("ACTUATION_UNSUPPORTED".into()),
+            Self::X11(backend) => backend.act_key(keys, owner, cancel),
+        }
+    }
+
     // Best-effort, but never silently declares the actuator clean: releases only what
     // `owner`'s own session caused to be retained, and only reports `true` once a release
     // is actually confirmed by the server. A no-op (returns `true`) for the fixture

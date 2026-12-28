@@ -307,20 +307,11 @@ fn classify_physical<C: Connection>(conn: &C, source: xinput::DeviceId) -> bool 
         .any(|info| is_xtest_device_name(&info.name))
 }
 
+// Drive 1.2a: extracted to `crate::keysyms::keycode_for_keysym` (shared with the
+// keyboard-combo actuation backend) — this wrapper's behavior is unchanged, it simply
+// fixes the keysym argument to Escape.
 fn discover_escape_keycode<C: Connection>(conn: &C) -> Option<u8> {
-    let setup = conn.setup();
-    let min = setup.min_keycode;
-    let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
-    let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
-    let per = usize::from(reply.keysyms_per_keycode);
-    if per == 0 {
-        return None;
-    }
-    reply
-        .keysyms
-        .chunks(per)
-        .position(|row| row.contains(&ESCAPE_KEYSYM))
-        .map(|offset| min + offset as u8)
+    crate::keysyms::keycode_for_keysym(conn, ESCAPE_KEYSYM)
 }
 
 // Review fix (condition 4): the ONLY thing that may ever flip `monitor_healthy` back to
