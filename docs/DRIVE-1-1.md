@@ -1025,6 +1025,64 @@ tiene esperas acotadas, está dispuesto a bloquearse aquí.
 - Sin cambios de alcance, sin rediseño arquitectónico, sin nuevas capacidades — ambas
   correcciones son estrictamente internas al mecanismo de rearme de 1.1c.
 
+## Validación física real (sesión XFCE/X11, post-merge, 2026-12-28)
+
+Tras el merge de Drive 1.1c (commit `89503fc` en `main`), se ejecutó una validación manual,
+interactiva y no reproducible automáticamente — complementaria a la suite Xvfb, nunca un
+sustituto de ella — contra una sesión XFCE/X11 real del operador, para confirmar lo que
+Xvfb honestamente no puede probar por sí solo: que un doble-Escape **físico genuino**
+dispara la parada.
+
+**Entorno**: XFCE sobre X11 local (`:0.0`), sesión de escritorio real del operador.
+**Objetivo**: una única ventana de laboratorio GTK ("Ultra Click Target", creada por
+`tests/x11_click_fixture.py`, el mismo fixture ya usado en los tests automáticos),
+vinculada en exclusiva vía `--x11 :0.0 <XID>` — el backend nunca pudo alcanzar ninguna otra
+ventana del escritorio del operador. `aivor-vision` se lanzó con `--enable-actuation`
+directamente desde un binario de depuración (`cargo build`), sin tocar la configuración
+habitual del usuario ni ninguna otra aplicación.
+
+**Método**: un cliente IPC mínimo y autónomo (script de un solo uso, fuera del repositorio,
+sin relación con `ultra-ipc.js`/AIVOR CLI) habló el protocolo crudo de `docs/IPC-v1.md`
+directamente sobre el socket Unix, ejecutando la secuencia completa descrita más abajo. La
+inyección sintética usó `xdotool key Escape` (vía XTEST), exactamente el mismo mecanismo
+que ya cubre `emergency::xvfb_tests::the_real_monitor_ignores_a_double_escape_delivered_via_xtest`
+bajo Xvfb — aquí repetido contra el monitor real, no simulado.
+
+**Resultados** (todos confirmados):
+
+| Comprobación | Resultado |
+|---|---|
+| Autorización de captura y actuación, arranque del monitor real | OK |
+| Clic real de referencia sobre el botón de la ventana de laboratorio | OK |
+| Doble-Escape **sintético** (XTEST, vía `xdotool`) — debe ignorarse | Ignorado correctamente |
+| Doble-Escape **físico real** (teclado del operador) — debe disparar la parada | Disparó la parada |
+| `capabilities` tras la parada: `emergencyStopped: true`, `actuationSupported: false` | OK |
+| Continuidad de Vision: `observe` sigue funcionando durante la parada | OK |
+| `act_click` durante la parada → `EMERGENCY_STOPPED`, sin evento físico alguno | OK |
+| `authorize_actuation` durante la parada → `EMERGENCY_STOPPED` | OK |
+| `clear_emergency_stop` (rearme) tras la parada → éxito | OK |
+| Tras el rearme: `actuationSupported: true`, pero la sesión existente necesita autorización nueva | OK |
+| `act_click` sin reautorizar tras el rearme → `ACTUATION_NOT_AUTHORIZED` | OK |
+| `authorize_actuation` explícito tras el rearme → éxito, y el clic final funciona | OK |
+
+**Incidente operativo durante la sesión, sin relación con el servicio bajo prueba**: la
+primera ejecución completa agotó la conexión de control por el `IDLE_TIMEOUT` de 30s del
+propio servicio (comportamiento correcto y documentado) porque el script de validación no
+mantuvo esa conexión activa durante la espera larga del gesto físico — un `BrokenPipeError`
+en el cliente de prueba, no un fallo de Drive 1.1c. Se completó el resto de la secuencia
+(rearme y reautorización) con una segunda conexión fresca, sin necesidad de repetir el
+gesto físico, ya que la parada real ya había quedado demostrada y registrada antes del
+fallo del script.
+
+**Limpieza**: la ventana de laboratorio y el proceso `aivor-vision` se cerraron al terminar;
+no quedó ningún proceso, ventana ni socket residual. La sesión del operador quedó intacta.
+
+**Lo que esta validación NO prueba** (honestamente, igual que el resto del proyecto):
+no sustituye la suite Xvfb (que sigue siendo la referencia reproducible y la que corre en
+CI); no cubre fallos abruptos del proceso o del servidor X (ver limitaciones ya documentadas
+en el diseño congelado de 1.1c); fue una sesión manual de un operador, no un test
+automatizado — no se añade al repositorio ni a la suite de pruebas.
+
 ## Diseño congelado — estado final
 
 Los dos puntos que 1.1a dejó pendientes y 1.1b congeló quedan resueltos en esta entrega:
