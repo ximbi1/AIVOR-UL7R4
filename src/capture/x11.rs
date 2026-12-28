@@ -90,6 +90,12 @@ pub struct X11 {
     #[cfg(test)]
     mid_key_gate:
         std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    // Drive 1.2b, test-only seam: same shape and purpose as `mid_key_gate`, but for
+    // `act_type` — paused right after a character has been fully pressed, released, and
+    // confirmed (see `test_type_checkpoint`'s own doc comment).
+    #[cfg(test)]
+    mid_type_gate:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -182,6 +188,8 @@ impl X11 {
             mid_click_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             mid_key_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            mid_type_gate: std::sync::Mutex::new(None),
         };
         let root = backend.geometry()?.root;
         if root != backend.conn.setup().roots[screen].root || !backend.current() {
@@ -812,6 +820,29 @@ impl X11 {
     #[cfg(not(test))]
     fn test_key_checkpoint(&self) {}
 
+    // Drive 1.2b, test-only seam: same shape as `arm_mid_key_gate`, for `act_type`'s own
+    // checkpoint (see `test_type_checkpoint`'s own doc comment).
+    #[cfg(test)]
+    pub(crate) fn arm_mid_type_gate(
+        &self,
+    ) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        *self.mid_type_gate.lock().unwrap() = Some((arrived_tx, proceed_rx));
+        (proceed_tx, arrived_rx)
+    }
+
+    #[cfg(test)]
+    fn test_type_checkpoint(&self) {
+        if let Some((arrived, proceed)) = self.mid_type_gate.lock().unwrap().take() {
+            let _ = arrived.send(());
+            let _ = proceed.recv();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn test_type_checkpoint(&self) {}
+
     fn button_code(button: Button) -> u8 {
         match button {
             Button::Left => 1,
@@ -1146,6 +1177,210 @@ impl X11 {
         Ok(())
     }
 
+    // Drive 1.2b: types `text` character by character against the bound window. Unlike
+    // `act_key` (which holds a whole combination at once because that's what a
+    // combination means), each character here is self-contained — pressed, released,
+    // and confirmed before the next one starts — so `held` never carries more than
+    // Shift plus one key at a time, and any interruption's blast radius is at most "this
+    // one character never completed", never the whole string.
+    pub fn act_type(
+        &mut self,
+        text: &str,
+        owner: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), ActuationFailure> {
+        if !self.held.is_empty() {
+            return Err("BUSY".into());
+        }
+        if cancel() {
+            return Err("ACTION_CANCELLED".into());
+        }
+        if !self.current() {
+            return Err("TARGET_CHANGED".into());
+        }
+        let root = self.geometry().map_err(|_| "TARGET_CHANGED")?.root;
+
+        // Review condition 3: the WHOLE string is resolved against a single coherent
+        // keymap/state reading before any physical event may be sent for it.
+        let (shift_keycode, resolved) = crate::keysyms::resolve_text(&self.conn, text)?;
+
+        if cancel() {
+            return Err("ACTION_CANCELLED".into());
+        }
+        if !self.focus_is_within_bound_window(root)? {
+            return Err("FOCUS_UNVERIFIABLE".into());
+        }
+        if self.foreign_input_held_excluding_self(root)? {
+            return Err("HELD_INPUT".into());
+        }
+
+        // Review condition 1: tracks whether ANY physical event has been sent across the
+        // WHOLE string, not just the character currently in progress. A character that
+        // completed and released cleanly still leaves `any_press_sent` true, because the
+        // text was genuinely partially typed — `act_key` uses
+        // `!self.held.is_empty()` for this same purpose, which is correct there (a combo
+        // stays retained as a whole until the very end) but would be WRONG here, since
+        // `act_type` releases each character before starting the next and `held` is
+        // routinely empty between characters even after real, physical progress.
+        let mut any_press_sent = false;
+        let mut press_error: Option<ActuationFailure> = None;
+
+        for (code, needs_shift) in resolved {
+            if needs_shift {
+                let shift_code = match shift_keycode {
+                    Some(code) => code,
+                    None => {
+                        // Unreachable in practice (`resolve_text` only resolves this
+                        // branch for a character that needed Shift after already
+                        // resolving `shift_keycode` itself), kept as a defensive
+                        // backstop rather than ever guessing a keycode.
+                        press_error = Some(ActuationFailure {
+                            code: "TEXT_UNSUPPORTED",
+                            physical_effect: any_press_sent,
+                        });
+                        break;
+                    }
+                };
+                match self.type_press(shift_code, owner, root, cancel, any_press_sent) {
+                    Ok(()) => any_press_sent = true,
+                    Err(err) => {
+                        press_error = Some(err);
+                        break;
+                    }
+                }
+            }
+            match self.type_press(code, owner, root, cancel, any_press_sent) {
+                Ok(()) => any_press_sent = true,
+                Err(err) => {
+                    press_error = Some(err);
+                    break;
+                }
+            }
+            // Release THIS character's press(es) before moving to the next one (review
+            // condition 1) — reuses `release_owned`, identical to `act_key`'s own final
+            // release pass, just run once per character instead of once for the whole
+            // combination. Returns directly on failure (unlike every other branch in
+            // this loop, which sets `press_error` and `break`s): `release_owned` has
+            // ALREADY made its one attempt at every one of this owner's entries here —
+            // falling through to the defensive release after the loop would retry it a
+            // second time and could silently succeed for real on that retry, masking a
+            // release that could not be confirmed on its real attempt.
+            if !self.release_owned(|entry| entry.owner == owner) {
+                return Err(ActuationFailure {
+                    code: "ACTION_UNCERTAIN",
+                    physical_effect: true,
+                });
+            }
+            // Drive 1.2b, test-only seam: a real integration test can pause here,
+            // deterministically, right after a character has fully landed and been
+            // released — e.g. to cancel mid-string and confirm exactly the already-typed
+            // prefix survives, with nothing retained and nothing retried.
+            self.test_type_checkpoint();
+        }
+
+        if let Some(err) = press_error {
+            // Defensive release is never conditioned on anything above: whatever is
+            // still in `held` for this owner (the in-progress character's Shift and/or
+            // key, if the interruption landed mid-character) is released
+            // unconditionally here — exactly like `act_key`'s own final release pass.
+            self.release_owned(|entry| entry.owner == owner);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    // Shared by `act_type`'s per-character loop: revalidates cancellation, focus,
+    // foreign input, and keyboard state (review conditions 2 and 3) immediately before
+    // THIS specific Press — called once for Shift and once for the character key, never
+    // just once per character — then pushes, sends, and confirms it. `physical_effect`
+    // on any failure BEFORE the push reflects the operation's cumulative
+    // `any_press_sent` (review condition 1), not just this character; a failure on the
+    // send itself (or anything after the push) is always `physical_effect: true`.
+    fn type_press(
+        &mut self,
+        code: u8,
+        owner: &str,
+        root: u32,
+        cancel: &dyn Fn() -> bool,
+        any_press_sent: bool,
+    ) -> Result<(), ActuationFailure> {
+        if cancel() {
+            return Err(ActuationFailure {
+                code: "ACTION_CANCELLED",
+                physical_effect: any_press_sent,
+            });
+        }
+        match self.focus_is_within_bound_window(root) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ActuationFailure {
+                    code: "FOCUS_UNVERIFIABLE",
+                    physical_effect: any_press_sent,
+                });
+            }
+            Err(code) => {
+                return Err(ActuationFailure {
+                    code,
+                    physical_effect: any_press_sent,
+                });
+            }
+        }
+        match self.foreign_input_held_excluding_self(root) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(ActuationFailure {
+                    code: "HELD_INPUT",
+                    physical_effect: any_press_sent,
+                });
+            }
+            Err(code) => {
+                return Err(ActuationFailure {
+                    code,
+                    physical_effect: any_press_sent,
+                });
+            }
+        }
+        // Review condition 3: repeated immediately before every single Press, not only
+        // once up front — if the active layout or a lock/latch changes mid-string, stop
+        // sending further characters rather than risk the wrong symbol.
+        if crate::keysyms::keyboard_state_is_supported(&self.conn) != Some(true) {
+            return Err(ActuationFailure {
+                code: "KEYBOARD_STATE_UNSUPPORTED",
+                physical_effect: any_press_sent,
+            });
+        }
+        if cancel() {
+            return Err(ActuationFailure {
+                code: "ACTION_CANCELLED",
+                physical_effect: any_press_sent,
+            });
+        }
+        self.held.push(HeldEntry {
+            kind: HeldKind::Key,
+            held: Held::Uncertain(code),
+            owner: owner.to_owned(),
+        });
+        if self.held.len() > MAX_HELD {
+            // Unreachable in practice (`act_type` never holds more than Shift plus one
+            // key at a time), kept as a hard backstop rather than trusting that
+            // invariant silently forever.
+            return Err(ActuationFailure {
+                code: "TEXT_UNSUPPORTED",
+                physical_effect: true,
+            });
+        }
+        if let Err(err) = self.send_event(KEY_PRESS_EVENT, code, root, 0, 0) {
+            return Err(ActuationFailure {
+                code: err,
+                physical_effect: true,
+            });
+        }
+        if let Some(entry) = self.held.last_mut() {
+            entry.held = Held::Confirmed(code);
+        }
+        Ok(())
+    }
+
     // Best-effort, but never silently declares the actuator clean: only clears a `held`
     // entry when its release is actually sent and its own confirmation round-trip
     // succeeds. Review fix (session ownership): only releases entries this `owner`
@@ -1281,6 +1516,13 @@ mod xvfb_tests {
 
         fn window(&mut self) -> u32 {
             self.next_line()["window"].as_u64().unwrap() as u32
+        }
+
+        // Drive 1.2b: reads the next `{"text": ...}` line emitted by
+        // `x11_type_fixture.py`'s `Gtk.Entry::changed` handler — the ACTUAL content a
+        // real application ended up with, not merely that a request was accepted.
+        fn next_text(&mut self) -> String {
+            self.next_line()["text"].as_str().unwrap().to_string()
         }
     }
 
@@ -2005,6 +2247,522 @@ mod xvfb_tests {
                 x11.emergency_release(),
                 "emergency_release must cover retained keys, not just buttons"
             );
+            assert!(x11.held.is_empty());
+        }
+    }
+
+    // Drive 1.2b: real Xvfb/GTK regressions for the text-typing actuation backend —
+    // same in-process conventions as `act_key_tests` above, observing the ACTUAL
+    // content of a real `Gtk.Entry` rather than a boolean/counter signal.
+    mod act_type_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use x11rb::protocol::xproto::InputFocus;
+
+        const KEYSYM_CAPS_LOCK: u32 = 0xffe5;
+
+        fn set_focus(conn: &RustConnection, window: u32) {
+            conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        // Review condition 4: sets the REAL, verified XKB layout identifier for the
+        // whole Xvfb session — `es` for Spanish, `es` with variant `cat` for Catalan
+        // (`setxkbmap -query` / `localectl list-x11-keymap-variants es` confirm `cat` is
+        // a VARIANT of the Spanish layout, with effective identifier `es(cat)`; the
+        // top-level XKB layout code `ca` is Canada, never Catalan — not assumed, not
+        // used). Safe to mutate global session state here because this project's Xvfb
+        // suite always runs with `--test-threads=1`.
+        fn set_layout(display: &str, layout: &str, variant: Option<&str>) {
+            let mut cmd = std::process::Command::new("setxkbmap");
+            cmd.env("DISPLAY", display).arg("-layout").arg(layout);
+            if let Some(variant) = variant {
+                cmd.arg("-variant").arg(variant);
+            }
+            assert!(
+                cmd.status().unwrap().success(),
+                "setxkbmap must succeed under Xvfb"
+            );
+        }
+
+        fn toggle_caps_lock(conn: &RustConnection, root: u32) {
+            let code = crate::keysyms::keycode_for_keysym(conn, KEYSYM_CAPS_LOCK)
+                .expect("the real keymap must be able to produce Caps_Lock");
+            conn.xtest_fake_input(KEY_PRESS_EVENT, code, 0, root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.xtest_fake_input(KEY_RELEASE_EVENT, code, 0, root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        #[test]
+        fn a_mixed_case_string_is_typed_and_the_application_observes_the_exact_content() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            let text = "AivOr 42";
+            x11.act_type(text, "owner-a", &|| false)
+                .expect("a real mixed-case string against a focused window must succeed");
+
+            let mut last = String::new();
+            for _ in 0..text.chars().count() {
+                last = fixture.next_text();
+            }
+            assert_eq!(
+                last, text,
+                "the GTK entry's own content must match character for character"
+            );
+            assert!(x11.held.is_empty());
+        }
+
+        // Review condition 4: verified against the REAL `es` XKB layout — `ñ`/`Ñ` have a
+        // dedicated key (direct, no dead key) under `es(basic)`; `á` does not (it is
+        // `dead_acute` + `a`) and must be rejected wholesale, before anything is sent.
+        #[test]
+        fn spanish_es_layout_types_n_tilde_directly_and_rejects_a_dead_key_accent() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            set_layout(&display, "es", None);
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            let text = "Ñoño";
+            x11.act_type(text, "owner-a", &|| false)
+                .expect("ñ/Ñ must resolve directly under the real \"es\" XKB layout");
+            let mut last = String::new();
+            for _ in 0..text.chars().count() {
+                last = fixture.next_text();
+            }
+            assert_eq!(last, text);
+            assert!(x11.held.is_empty());
+
+            let result = x11.act_type("á", "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "TEXT_UNSUPPORTED",
+                    physical_effect: false,
+                }),
+                "á is a dead-key sequence (dead_acute + a) under \"es\" — never composed, \
+                 rejected wholesale"
+            );
+            assert!(x11.held.is_empty());
+
+            set_layout(&display, "us", None);
+        }
+
+        // Review condition 4: verified against the REAL `es(cat)` variant (Catalan is a
+        // VARIANT of the Spanish layout, not its own top-level layout — `ca` is Canada).
+        // `ç`/`Ç` and the inverted punctuation `¡`/`¿` are all direct keys inherited from
+        // `es(basic)`.
+        #[test]
+        fn catalan_es_cat_variant_types_c_cedilla_and_inverted_punctuation_directly() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            set_layout(&display, "es", Some("cat"));
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            // Deliberately avoids any accented vowel (á/é/í/ó/ú) — those are dead-key
+            // sequences inherited from `es(basic)`, same as plain "es" (see the Spanish
+            // test above), and out of scope for this increment either way.
+            let text = "¡Hola, çÇ?¿";
+            x11.act_type(text, "owner-a", &|| false)
+                .expect("ç/Ç and ¡/¿ must resolve directly under the real \"es(cat)\" XKB variant");
+            let mut last = String::new();
+            for _ in 0..text.chars().count() {
+                last = fixture.next_text();
+            }
+            assert_eq!(last, text);
+            assert!(x11.held.is_empty());
+
+            set_layout(&display, "us", None);
+        }
+
+        #[test]
+        fn an_unverifiable_focus_refuses_the_text_before_sending_anything() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            let mut decoy = Fixture::spawn("x11_fixture.py", &["200", "150", "decoy"]);
+            let decoy_window = decoy.window();
+            set_focus(&x11.conn, decoy_window);
+
+            let result = x11.act_type("hola", "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "FOCUS_UNVERIFIABLE",
+                    physical_effect: false,
+                })
+            );
+            assert!(x11.held.is_empty());
+        }
+
+        // Review condition 2: focus is re-verified before EVERY Press, including the
+        // character press that follows a Shift press within the SAME character — losing
+        // focus mid-string must stop any further character, but never block releasing
+        // whatever was already genuinely pressed.
+        #[test]
+        fn losing_focus_mid_string_stops_further_characters_but_releases_what_was_pressed() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+            let mut decoy = Fixture::spawn("x11_fixture.py", &["200", "150", "decoy"]);
+            let decoy_window = decoy.window();
+
+            let (proceed, arrived) = x11.arm_mid_type_gate();
+            let handle = thread::spawn(move || {
+                let result = x11.act_type("ab", "owner-a", &|| false);
+                (result, x11)
+            });
+
+            arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first character ('a') must land before this timeout");
+
+            let (focus_conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+            set_focus(&focus_conn, decoy_window);
+
+            proceed.send(()).unwrap();
+            let (result, x11) = handle.join().unwrap();
+
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "FOCUS_UNVERIFIABLE",
+                    physical_effect: true,
+                }),
+                "the second character must never be pressed once focus moved away, but the \
+                 first one's own physical effect must still be reported"
+            );
+            assert!(
+                x11.held.is_empty(),
+                "the first character was already released before the checkpoint fired"
+            );
+            assert_eq!(
+                fixture.next_text(),
+                "a",
+                "exactly the already-typed prefix must have landed, nothing more"
+            );
+        }
+
+        // Review condition 1: a cancellation landing after SEVERAL characters have
+        // already completed and been released must still report `physical_effect: true`
+        // — `held` being empty between characters must never be mistaken for "nothing
+        // happened yet". Also proves the exact written prefix and the absence of any
+        // retry or duplication.
+        #[test]
+        fn a_cancellation_after_several_characters_reports_cumulative_physical_effect() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            // `cancel()`'s call sequence inside `act_type`, for "abc" (no character here
+            // needs Shift): (1) top-of-function, (2) post-resolve_text, then per
+            // character two calls inside `type_press` (one at its own top, one right
+            // before the Press). Calls 1-6 cover the top-level checks plus both
+            // characters 'a' and 'b' completing; call 7 is 'c's first check — landing
+            // the cancellation there interrupts 'c' before anything of it is sent, with
+            // 'a' and 'b' already typed and released.
+            let calls = AtomicUsize::new(0);
+            let cancel = || calls.fetch_add(1, Ordering::SeqCst) >= 6;
+
+            let result = x11.act_type("abc", "owner-a", &cancel);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "ACTION_CANCELLED",
+                    physical_effect: true,
+                }),
+                "two characters were already typed and released before this cancellation"
+            );
+            assert!(
+                x11.held.is_empty(),
+                "'c' must never have been pushed into `held` at all"
+            );
+            assert_eq!(fixture.next_text(), "a");
+            assert_eq!(
+                fixture.next_text(),
+                "ab",
+                "exactly the prefix that completed before cancellation — no retry, no \
+                 duplication, and 'c' never arrived"
+            );
+        }
+
+        // Review condition 2: a REAL foreign key already physically held must block
+        // typing before anything of ours is sent.
+        #[test]
+        fn a_physically_held_foreign_key_blocks_typing_before_sending_anything() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            let z_code = crate::keysyms::keycode_for_keysym(&x11.conn, u32::from(b'z'))
+                .expect("the real keymap must be able to produce 'z'");
+            x11.conn
+                .xtest_fake_input(KEY_PRESS_EVENT, z_code, 0, x11.root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+
+            let result = x11.act_type("ab", "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "HELD_INPUT",
+                    physical_effect: false,
+                })
+            );
+            assert!(x11.held.is_empty());
+
+            x11.conn
+                .xtest_fake_input(KEY_RELEASE_EVENT, z_code, 0, x11.root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        // Review condition 1 / 3: a release failure on a character's key must report
+        // `ACTION_UNCERTAIN` and never leave anything pressed unnecessarily —
+        // `release_owned` attempts every one of this owner's entries regardless of an
+        // earlier failure, confirmed here against the real X11 server via `QueryKeymap`.
+        #[test]
+        fn a_release_failure_reports_action_uncertain_and_leaves_nothing_pressed() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            let a_code = crate::keysyms::keycode_for_keysym(&x11.conn, u32::from(b'a'))
+                .expect("the real keymap must be able to produce 'a'");
+
+            // Event order for a single lowercase character: Press 'a' (1), Release 'a'
+            // (2, synthetically FAILED).
+            x11.force_send_failure_in(2);
+            let result = x11.act_type("a", "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "ACTION_UNCERTAIN",
+                    physical_effect: true,
+                })
+            );
+            assert_eq!(x11.held.len(), 1, "'a' must remain retained, Uncertain");
+            assert_eq!(x11.held[0].held.code(), a_code);
+
+            let keymap = x11.conn.query_keymap().unwrap().reply().unwrap().keys;
+            let is_down = |code: u8| keymap[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+            assert!(
+                is_down(a_code),
+                "the press was real and its failed release never landed"
+            );
+
+            assert_eq!(
+                x11.act_type("b", "owner-a", &|| false),
+                Err(ActuationFailure {
+                    code: "BUSY",
+                    physical_effect: false,
+                }),
+                "a pending retention must still block every new action"
+            );
+
+            assert!(x11.release_all("owner-a"));
+            assert!(x11.held.is_empty());
+            assert_eq!(fixture.next_text(), "a");
+        }
+
+        // Review condition: the global, ownership-agnostic emergency release must cover
+        // a key retained by `act_type` exactly like it already covers `act_key`'s.
+        #[test]
+        fn emergency_release_also_releases_a_key_retained_by_act_type() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            x11.force_send_failure_in(2);
+            let result = x11.act_type("a", "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "ACTION_UNCERTAIN",
+                    physical_effect: true,
+                })
+            );
+            assert_eq!(x11.held.len(), 1);
+
+            assert!(
+                x11.emergency_release(),
+                "emergency_release must cover a key retained by act_type, not just act_key"
+            );
+            assert!(x11.held.is_empty());
+            assert_eq!(fixture.next_text(), "a");
+        }
+
+        // Review condition 3: a locked modifier (Caps Lock) is refused outright —
+        // never modified or compensated for — before anything is sent.
+        #[test]
+        fn a_locked_caps_lock_is_rejected_before_sending_anything() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            toggle_caps_lock(&x11.conn, x11.root);
+
+            let result = x11.act_type("abc", "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "KEYBOARD_STATE_UNSUPPORTED",
+                    physical_effect: false,
+                }),
+                "Caps Lock locked must refuse the whole string before any Press"
+            );
+            assert!(x11.held.is_empty());
+
+            toggle_caps_lock(&x11.conn, x11.root);
+        }
+
+        // Review condition 3: if the keyboard state changes MID-string (here, Caps Lock
+        // toggled on between two characters — a real, reproducible proxy for "the
+        // layout/state changed while typing", since forcing a genuine non-base XKB
+        // GROUP switch isn't reliably reproducible under Xvfb, same limitation already
+        // documented for Drive 1.2a's `active_group_is_base`), further characters must
+        // stop, and the already-typed prefix must be reported as having had physical
+        // effect.
+        #[test]
+        fn a_keyboard_state_change_mid_string_stops_further_characters() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+            let root = x11.root;
+
+            let (proceed, arrived) = x11.arm_mid_type_gate();
+            let handle = thread::spawn(move || {
+                let result = x11.act_type("ab", "owner-a", &|| false);
+                (result, x11)
+            });
+
+            arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first character ('a') must land before this timeout");
+
+            let (state_conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+            toggle_caps_lock(&state_conn, root);
+
+            proceed.send(()).unwrap();
+            let (result, x11) = handle.join().unwrap();
+
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "KEYBOARD_STATE_UNSUPPORTED",
+                    physical_effect: true,
+                }),
+                "the second character must never be pressed once the state became \
+                 untrusted, but the first one's own physical effect must still be reported"
+            );
+            assert!(x11.held.is_empty());
+            assert_eq!(fixture.next_text(), "a");
+
+            toggle_caps_lock(&x11.conn, x11.root);
+        }
+
+        // Review: `MAX_TYPE_LEN` is only useful if it actually fits `actuate()`'s fixed
+        // deadline (`wire::IO_TIMEOUT - 150ms`, see `server.rs`) with margin — exercised
+        // here against the worst case (every character needs Shift).
+        #[test]
+        fn the_longest_admitted_string_completes_well_within_the_actuation_deadline() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_type_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            let text: String = "AB"
+                .chars()
+                .cycle()
+                .take(crate::keysyms::MAX_TYPE_LEN)
+                .collect();
+            let started = Instant::now();
+            x11.act_type(&text, "owner-a", &|| false)
+                .expect("the longest admitted string must still succeed");
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(2500),
+                "a {}-character all-Shift string took {:?}, leaving too little margin \
+                 against actuate()'s ~2.85s budget",
+                crate::keysyms::MAX_TYPE_LEN,
+                elapsed
+            );
+
+            let mut last = String::new();
+            for _ in 0..text.chars().count() {
+                last = fixture.next_text();
+            }
+            assert_eq!(last, text);
             assert!(x11.held.is_empty());
         }
     }

@@ -293,6 +293,150 @@ fn active_group_is_base<C: Connection>(conn: &C) -> Option<bool> {
     Some(state.group == xkb::Group::M1)
 }
 
+// Drive 1.2b: text typing (`act_type`). Builds on the group-base precondition above by
+// adding exactly one more level (Shift) and a fixed, closed character range — no
+// dead-key composition, no AltGr/level 3, no layout/group synthesis, no clipboard, no
+// keymap modification.
+
+/// X11 keysyms for printable ASCII (`0x20..=0x7e`) and the Latin-1 Supplement
+/// (`0xa0..=0xff`) are numerically IDENTICAL to the character's own Unicode scalar
+/// value (X11/keysymdef.h) — this covers the Spanish/Catalan alphabet (`ñ`, `Ñ`, `ç`,
+/// `Ç`, `¡`, `¿`, and more) without any per-language table, by asking the live keymap
+/// whether a direct key exists, never by assuming a layout. Anything outside that range
+/// (ASCII control characters, and Unicode beyond Latin-1) is out of scope for this
+/// increment and returns `None`.
+fn keysym_for_char(c: char) -> Option<u32> {
+    match u32::from(c) {
+        cp @ 0x20..=0x7e => Some(cp),
+        cp @ 0xa0..=0xff => Some(cp),
+        _ => None,
+    }
+}
+
+pub const MAX_TYPE_LEN: usize = 64;
+
+/// The shape-only half of `resolve_text`'s validation — length bounds, checkable with
+/// no connection at all. Mirrors `validate_combo_shape`'s separation for the same
+/// reason: proving the rejection is possible before any X server round trip.
+fn validate_text_length(text: &str) -> Result<(), &'static str> {
+    if text.is_empty() || text.chars().count() > MAX_TYPE_LEN {
+        Err("TEXT_UNSUPPORTED")
+    } else {
+        Ok(())
+    }
+}
+
+/// One coherent reading of the live keymap (review condition 3): `resolve_text` takes
+/// this snapshot ONCE and resolves every character in the string against it, rather
+/// than re-querying per character — closing a window where the keymap could change
+/// mid-resolution between two characters' lookups.
+struct KeymapSnapshot {
+    min_keycode: u8,
+    keysyms_per_keycode: usize,
+    keysyms: Vec<u32>,
+}
+
+fn read_keymap_snapshot<C: Connection>(conn: &C) -> Option<KeymapSnapshot> {
+    let setup = conn.setup();
+    let min = setup.min_keycode;
+    let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+    let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
+    let per = usize::from(reply.keysyms_per_keycode);
+    if per == 0 {
+        return None;
+    }
+    Some(KeymapSnapshot {
+        min_keycode: min,
+        keysyms_per_keycode: per,
+        keysyms: reply.keysyms,
+    })
+}
+
+/// Looks up `keysym` within an already-captured snapshot, returning the keycode and
+/// whether Shift must be held to produce it. Only level 0 (row position 0, unshifted)
+/// and level 1 (row position 1, Shift) of the BASE group are ever considered — the same
+/// position-0-only discipline `keycode_for_unshifted_keysym` applies to combos, extended
+/// by exactly one level since typed text (unlike a combo) must be able to produce
+/// uppercase letters and shifted punctuation. Never looks past level 1: AltGr/level 3
+/// and any other group are out of scope.
+fn lookup_in_snapshot(snapshot: &KeymapSnapshot, keysym: u32) -> Option<(u8, bool)> {
+    snapshot
+        .keysyms
+        .chunks(snapshot.keysyms_per_keycode)
+        .enumerate()
+        .find_map(|(offset, row)| {
+            if row.first() == Some(&keysym) {
+                Some((snapshot.min_keycode + offset as u8, false))
+            } else if row.get(1) == Some(&keysym) {
+                Some((snapshot.min_keycode + offset as u8, true))
+            } else {
+                None
+            }
+        })
+}
+
+/// Confirms the keyboard state is one `lookup_in_snapshot`'s level-0/level-1 reading can
+/// trust: the active XKB group is the base group (the same precondition
+/// `keycode_for_unshifted_keysym` already requires), AND no modifier is currently
+/// latched or locked (review condition 3) — Caps Lock, for instance, silently swaps
+/// which level a bare keypress produces without any Shift held, which would make
+/// `act_type` type the wrong case without ever knowing it. A latched/locked state is
+/// refused outright (`KEYBOARD_STATE_UNSUPPORTED`), never cleared or compensated for —
+/// this module has no business turning a user's Caps Lock off. `pub(crate)` so
+/// `capture::x11::act_type` can repeat this exact check immediately before every
+/// physical Press, not only once up front.
+pub(crate) fn keyboard_state_is_supported<C: Connection>(conn: &C) -> Option<bool> {
+    conn.xkb_use_extension(1, 0).ok()?.reply().ok()?;
+    let state = conn
+        .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(
+        state.group == xkb::Group::M1
+            && u16::from(state.latched_mods) == 0
+            && u16::from(state.locked_mods) == 0,
+    )
+}
+
+/// Resolves an ENTIRE text string before any physical event may be sent for it (same
+/// whole-request-first discipline `resolve_combo` already applies to combinations):
+/// length bounds, the keyboard-state precondition, and every character's keysym→keycode
+/// lookup against a SINGLE keymap snapshot (review condition 3). Any one unresolvable
+/// character rejects the whole string as `TEXT_UNSUPPORTED` — nothing is ever partially
+/// typed because resolution itself failed partway through.
+///
+/// Returns `(shift_keycode, chars)`: `chars` is `(keycode, needs_shift)` pairs in the
+/// same order as the string's characters; `shift_keycode` is the keycode that currently
+/// produces `Shift_L` under this SAME snapshot, resolved once and shared by every
+/// character that needs it — `None` only when no character in the string needs Shift at
+/// all. If a character needs Shift but `Shift_L` itself cannot be resolved from the live
+/// keymap (not realistic on any real keyboard, but never assumed), the whole string is
+/// rejected rather than guessing a keycode.
+pub type ResolvedText = (Option<u8>, Vec<(u8, bool)>);
+
+pub fn resolve_text<C: Connection>(conn: &C, text: &str) -> Result<ResolvedText, &'static str> {
+    validate_text_length(text)?;
+    if keyboard_state_is_supported(conn) != Some(true) {
+        return Err("KEYBOARD_STATE_UNSUPPORTED");
+    }
+    let snapshot = read_keymap_snapshot(conn).ok_or("TEXT_UNSUPPORTED")?;
+    let chars: Vec<(u8, bool)> = text
+        .chars()
+        .map(|c| {
+            let keysym = keysym_for_char(c).ok_or("TEXT_UNSUPPORTED")?;
+            lookup_in_snapshot(&snapshot, keysym).ok_or("TEXT_UNSUPPORTED")
+        })
+        .collect::<Result<_, &'static str>>()?;
+    let shift_keycode = if chars.iter().any(|(_, needs_shift)| *needs_shift) {
+        let (code, _) = lookup_in_snapshot(&snapshot, KEYSYM_SHIFT_L).ok_or("TEXT_UNSUPPORTED")?;
+        Some(code)
+    } else {
+        None
+    };
+    Ok((shift_keycode, chars))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +607,121 @@ mod tests {
             "f13",
             "an out-of-range function-key-shaped name passes through unchanged, left for \
              keysym_for_name to reject"
+        );
+    }
+
+    // Drive 1.2b: exact boundaries of the two admitted Unicode ranges (printable ASCII
+    // and Latin-1 Supplement) — everything else, including the C0/C1 control ranges
+    // sitting right next to them, must be rejected.
+    #[test]
+    fn keysym_for_char_covers_exactly_printable_ascii_and_latin1_supplement() {
+        assert_eq!(
+            keysym_for_char('\u{1f}'),
+            None,
+            "C0 control, just below space"
+        );
+        assert_eq!(keysym_for_char(' '), Some(0x20));
+        assert_eq!(keysym_for_char('~'), Some(0x7e));
+        assert_eq!(keysym_for_char('\u{7f}'), None, "DEL, just above '~'");
+        assert_eq!(
+            keysym_for_char('\u{9f}'),
+            None,
+            "C1 control, just below NBSP"
+        );
+        assert_eq!(
+            keysym_for_char('\u{a0}'),
+            Some(0xa0),
+            "NBSP, start of Latin-1 Supplement"
+        );
+        assert_eq!(keysym_for_char('ñ'), Some(0xf1));
+        assert_eq!(keysym_for_char('Ñ'), Some(0xd1));
+        assert_eq!(keysym_for_char('ç'), Some(0xe7));
+        assert_eq!(keysym_for_char('¡'), Some(0xa1));
+        assert_eq!(keysym_for_char('¿'), Some(0xbf));
+        assert_eq!(keysym_for_char('\u{ff}'), Some(0xff));
+        assert_eq!(
+            keysym_for_char('\u{100}'),
+            None,
+            "just past Latin-1 Supplement"
+        );
+        assert_eq!(
+            keysym_for_char('á'),
+            Some(0xe1),
+            "resolvable as a keysym — whether the live keymap can actually produce it without a dead key is a separate, connection-dependent question"
+        );
+        assert_eq!(
+            keysym_for_char('€'),
+            None,
+            "outside Latin-1 entirely, not just unmapped on a given layout"
+        );
+    }
+
+    #[test]
+    fn text_length_is_rejected_without_any_connection() {
+        assert_eq!(
+            validate_text_length(""),
+            Err("TEXT_UNSUPPORTED"),
+            "empty text"
+        );
+        assert_eq!(
+            validate_text_length(&"a".repeat(MAX_TYPE_LEN)),
+            Ok(()),
+            "exactly at the limit must be accepted"
+        );
+        assert_eq!(
+            validate_text_length(&"a".repeat(MAX_TYPE_LEN + 1)),
+            Err("TEXT_UNSUPPORTED"),
+            "one over the limit must be rejected"
+        );
+    }
+
+    fn snapshot(per: usize, rows: &[&[u32]]) -> KeymapSnapshot {
+        let mut keysyms = Vec::with_capacity(rows.len() * per);
+        for row in rows {
+            let mut padded = row.to_vec();
+            padded.resize(per, 0);
+            keysyms.extend(padded);
+        }
+        KeymapSnapshot {
+            min_keycode: 8,
+            keysyms_per_keycode: per,
+            keysyms,
+        }
+    }
+
+    #[test]
+    fn lookup_in_snapshot_finds_level_0_and_level_1_and_nothing_past_them() {
+        let snap = snapshot(
+            4,
+            &[
+                &[u32::from(b'a'), u32::from(b'A'), 0, 0],
+                &[u32::from(b'1'), u32::from(b'!'), u32::from(b'1'), 0],
+            ],
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'a')),
+            Some((8, false)),
+            "level 0 of the first row"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'A')),
+            Some((8, true)),
+            "level 1 of the first row needs Shift"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'1')),
+            Some((9, false)),
+            "level 0 of the second row, even though the same keysym repeats at level 2"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'!')),
+            Some((9, true)),
+            "level 1 of the second row"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'z')),
+            None,
+            "absent from every row"
         );
     }
 }

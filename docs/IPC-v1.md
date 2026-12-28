@@ -65,6 +65,7 @@ El backend XTest de clic y movimiento (`src/capture/x11.rs`, probado directament
 {"version":1,"id":"a2","op":"act_click","params":{"frameId":"…","x":120,"y":40,"button":"left","clientActionId":"click-1"}}
 {"version":1,"id":"a3","op":"act_release_all","params":{}}
 {"version":1,"id":"a4","op":"act_key","params":{"frameId":"…","keys":["ctrl","c"],"clientActionId":"combo-1"}}
+{"version":1,"id":"a5","op":"act_type","params":{"frameId":"…","text":"¡Ñandú, ça va!","clientActionId":"type-1"}}
 ```
 
 - `x`/`y` se expresan en el **mismo espacio de píxeles que el JPEG de `frameId`** (igual que `inspect`), nunca en coordenadas de pantalla. El servicio transforma esas coordenadas a través de la geometría de la ventana capturada en ese `frameId` exacto, y revalida esa geometría (tolerancia cero) justo antes de actuar.
@@ -84,6 +85,15 @@ El backend XTest de clic y movimiento (`src/capture/x11.rs`, probado directament
 - La liberación es incondicional y en **orden inverso** al de pulsación una vez que la primera tecla aterrizó — igual disciplina que `act_click`.
 - `clientActionId` sigue las mismas reglas de deduplicación que `act_move`/`act_click`.
 
+**`act_type` (Drive 1.2b)** — escribe una cadena de texto carácter a carácter contra la ventana vinculada. Ver `DRIVE-1-2.md` para el diseño de seguridad completo; resumen normativo aquí:
+
+- `text`: cadena no vacía, de hasta 64 caracteres Unicode, cada uno dentro del rango ASCII imprimible o Latin-1 Suplementario (cubre el alfabeto español/catalán básico — `ñ`, `ç`, `¡`, `¿`, etc. — sin ninguna tabla por idioma). Nunca interpretado como keysyms arbitrarios fuera de ese rango cerrado.
+- `frameId` ancla la operación igual que `act_key` (liveness, nunca geometría) — `act_type` también verifica el **foco de entrada real**.
+- Antes de CUALQUIER evento físico: la cadena entera se resuelve contra una única lectura coherente del keymap y del estado XKB (grupo activo + ningún modificador bloqueado/enganchado); cualquier carácter no resoluble de forma directa y no ambigua (incluidas las secuencias de tecla muerta, p. ej. acentos en el layout "es" real, y cualquier cosa que exigiría AltGr) rechaza la cadena ENTERA antes de escribir nada.
+- Cada carácter es autocontenido: Shift (si hace falta) y la tecla se pulsan y se sueltan antes de pasar al siguiente — no se retiene nada entre caracteres. Foco, entrada ajena, cancelación y estado de teclado se revalidan antes de CADA pulsación individual, incluida la del carácter tras un Shift propio.
+- Un carácter que completó y se liberó limpiamente cuenta como efecto físico real para el resto de la operación — una interrupción posterior nunca se reporta como "nada ocurrió" solo porque no quede nada retenido en ese instante.
+- `clientActionId` sigue las mismas reglas de deduplicación que el resto de `act_*`.
+
 **Nuevos códigos de error** (acumulados sobre los de Drive 1.1a):
 
 | Código | Motivo |
@@ -102,6 +112,8 @@ El backend XTest de clic y movimiento (`src/capture/x11.rs`, probado directament
 | `EMERGENCY_MONITOR_UNAVAILABLE` (Drive 1.1c) | El monitor de emergencia de este proceso no está operativo. No reintentable — requiere reiniciar el servicio. |
 | `FOCUS_UNVERIFIABLE` (Drive 1.2a) | El foco de entrada no pudo verificarse con confianza como la ventana autorizada (o un descendiente). Nunca se envía la tecla "por si acaso". |
 | `COMBINATION_UNSUPPORTED` (Drive 1.2a) | La combinación de teclas solicitada se rechaza antes de enviar ningún evento físico — forma inválida, nombre desconocido/ambiguo, o un atajo global de escritorio conocido y excluido. No reintentable tal cual. |
+| `TEXT_UNSUPPORTED` (Drive 1.2b) | El texto solicitado se rechaza antes de enviar ningún evento físico — vacío, demasiado largo, o con al menos un carácter que el layout activo no puede producir de forma directa y no ambigua (fuera del rango admitido, o solo alcanzable mediante tecla muerta, AltGr o un grupo no base). No reintentable tal cual. |
+| `KEYBOARD_STATE_UNSUPPORTED` (Drive 1.2b) | El estado de teclado en vivo no es de confianza para escribir texto — un grupo de layout no base activo, o un modificador bloqueado/enganchado (p. ej. Bloq Mayús). Nunca modificado ni liberado por el servicio. Reintentable una vez el estado cambie por sí solo. |
 
 Ningún cliente debe reintentar `ACTION_UNCERTAIN` esperando resolverlo — el estado queda así de forma permanente para esa sesión; solo una observación nueva y una decisión explícita (fuera de este protocolo) pueden continuar con seguridad.
 
