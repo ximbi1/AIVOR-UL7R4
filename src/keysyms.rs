@@ -99,11 +99,26 @@ const KNOWN_GLOBAL_SHORTCUTS: &[(&[&str], &str)] = &[
 ];
 
 fn is_known_global_shortcut(modifiers: &HashSet<String>, final_key: &str) -> bool {
-    KNOWN_GLOBAL_SHORTCUTS.iter().any(|(mods, key)| {
+    if KNOWN_GLOBAL_SHORTCUTS.iter().any(|(mods, key)| {
         *key == final_key
             && mods.len() == modifiers.len()
             && mods.iter().all(|m| modifiers.contains(*m))
-    })
+    }) {
+        return true;
+    }
+    // Review fix (round 2, finding 4): Ctrl+Alt+F1..F12 is the classic Linux VT-switch
+    // combo — excluded as a whole range rather than as 12 literal table entries.
+    if modifiers.len() == 2
+        && modifiers.contains("ctrl")
+        && modifiers.contains("alt")
+        && let Some(n) = final_key
+            .strip_prefix('f')
+            .and_then(|rest| rest.parse::<u32>().ok())
+        && (1..=12).contains(&n)
+    {
+        return true;
+    }
+    false
 }
 
 pub const MAX_COMBO_LEN: usize = 4;
@@ -150,16 +165,25 @@ fn validate_combo_shape(keys: &[String]) -> Result<Vec<String>, &'static str> {
 /// sent for it (review condition 4) — malformed shape, duplicate names, duplicate
 /// resolved keycodes, unknown names, keys the current keymap cannot produce, and known
 /// global shortcuts are all rejected here, up front, as `COMBINATION_UNSUPPORTED`.
-/// Resolution reads the CURRENT keymap fresh (via `keycode_for_keysym`), never cached —
-/// the same reasoning `emergency.rs`'s own keycode lookup documents. Returns the
-/// resolved keycodes in the SAME order as `keys`.
+/// Resolution reads the CURRENT keymap fresh (via `keycode_for_unshifted_keysym`), never
+/// cached — the same reasoning `emergency.rs`'s own keycode lookup documents. Returns
+/// the resolved keycodes in the SAME order as `keys`.
+///
+/// Review fix (round 2, finding 1): uses the CONSERVATIVE, Drive-specific lookup —
+/// `keycode_for_keysym` (shared with `emergency.rs`) accepts a match at ANY position in
+/// the keycode's row, including one that would only actually be produced with a
+/// modifier or keyboard group already active (e.g. Shift, AltGr, a layout group
+/// switch). `act_key` never synthesizes any of those (out of scope until text typing,
+/// 1.2b), so a match that isn't at the base (unshifted, group 1, level 0) position
+/// would silently send the WRONG symbol. Rejected here as `COMBINATION_UNSUPPORTED`
+/// rather than ever guessing.
 pub fn resolve_combo<C: Connection>(conn: &C, keys: &[String]) -> Result<Vec<u8>, &'static str> {
     let lowered = validate_combo_shape(keys)?;
     let mut resolved = Vec::with_capacity(lowered.len());
     let mut seen_codes = HashSet::new();
     for name in &lowered {
         let keysym = keysym_for_name(name).ok_or("COMBINATION_UNSUPPORTED")?;
-        let code = keycode_for_keysym(conn, keysym).ok_or("COMBINATION_UNSUPPORTED")?;
+        let code = keycode_for_unshifted_keysym(conn, keysym).ok_or("COMBINATION_UNSUPPORTED")?;
         if !seen_codes.insert(code) {
             // Two different accepted names resolved to the SAME physical key under the
             // current keymap — treat as ambiguous rather than silently deduping.
@@ -186,6 +210,32 @@ pub fn keycode_for_keysym<C: Connection>(conn: &C, keysym: u32) -> Option<u8> {
         .keysyms
         .chunks(per)
         .position(|row| row.contains(&keysym))
+        .map(|offset| min + offset as u8)
+}
+
+/// Drive-only, conservative counterpart to `keycode_for_keysym` (review fix, round 2,
+/// finding 1): only accepts a match at the FIRST position of its row — the base,
+/// unshifted, group-1 level-0 symbol a bare press of that key actually produces. A
+/// keysym appearing only at a later position in the row would need Shift, AltGr, or a
+/// keyboard group switch already active to be produced for real; `act_key` never
+/// synthesizes any of those, so accepting such a match would silently send the WRONG
+/// character. `emergency.rs`'s own `discover_escape_keycode` deliberately keeps using
+/// the lenient `keycode_for_keysym` above, unchanged — Escape is never shift-dependent
+/// in any real layout, so this stricter variant exists solely for Drive's keyboard
+/// actuation path, not as a replacement for the monitor's own lookup.
+pub fn keycode_for_unshifted_keysym<C: Connection>(conn: &C, keysym: u32) -> Option<u8> {
+    let setup = conn.setup();
+    let min = setup.min_keycode;
+    let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+    let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
+    let per = usize::from(reply.keysyms_per_keycode);
+    if per == 0 {
+        return None;
+    }
+    reply
+        .keysyms
+        .chunks(per)
+        .position(|row| row.first() == Some(&keysym))
         .map(|offset| min + offset as u8)
 }
 
@@ -303,6 +353,104 @@ mod tests {
         assert_eq!(
             validate_combo_shape(&names(&["ctrl", "k"])),
             Ok(names(&["ctrl", "k"]))
+        );
+    }
+
+    // Review fix (round 2, finding 4): the classic Linux VT-switch range, excluded as a
+    // whole rather than as 12 literal table entries.
+    #[test]
+    fn ctrl_alt_fn_range_is_rejected_as_a_known_global_shortcut() {
+        for n in 1..=12 {
+            assert_eq!(
+                validate_combo_shape(&names(&["ctrl", "alt", &format!("f{n}")])),
+                Err("COMBINATION_UNSUPPORTED"),
+                "ctrl+alt+f{n} must be rejected"
+            );
+        }
+        // Out of range must NOT be caught by this rule (f13 isn't even a valid key name
+        // at all, but that's a different rejection reason — shape validation alone
+        // can't distinguish the two without a connection, so this just confirms the
+        // VT-switch check doesn't accidentally swallow unrelated modifiers).
+        assert_eq!(
+            validate_combo_shape(&names(&["alt", "f1"])),
+            Ok(names(&["alt", "f1"])),
+            "alt+f1 alone (no ctrl) is not the VT-switch combo"
+        );
+    }
+}
+
+// Review fix (round 2, finding 1): real Xvfb regression proving `resolve_combo` rejects
+// a keysym that the live keymap can only produce at a non-base position (requiring an
+// implicit modifier/group this module never synthesizes) — the exact ambiguity
+// `keycode_for_unshifted_keysym` exists to refuse, rather than silently resolving to a
+// keycode that would send the WRONG symbol. Mirrors the Xvfb convention used elsewhere
+// in this project (only runs under AIVOR_TEST_XVFB=1).
+#[cfg(test)]
+mod xvfb_tests {
+    use super::*;
+    use x11rb::rust_connection::RustConnection;
+
+    fn xvfb_ready() -> Option<String> {
+        if std::env::var("AIVOR_TEST_XVFB").ok().as_deref() != Some("1") {
+            return None;
+        }
+        std::env::var("DISPLAY").ok().filter(|d| d.starts_with(':'))
+    }
+
+    #[test]
+    fn a_keysym_available_only_at_a_non_base_keymap_position_is_rejected() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!(
+                "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see docs/VISION-3.md)"
+            );
+            return;
+        };
+        let (conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+
+        // Pick a real keycode (originally mapping 'z', never used by any other Drive
+        // 1.2a test) and remap it so its target keysym sits ONLY at the second
+        // (shifted) position of its row, with an unrelated symbol at the base position
+        // — exactly what a bare, unmodified press of that key would actually produce.
+        let target_keysym = u32::from(b'z');
+        let keycode = keycode_for_keysym(&conn, target_keysym)
+            .expect("the real keymap must be able to produce 'z' before remapping it");
+        let unrelated_base = u32::from(b'y');
+        conn.change_keyboard_mapping(1, keycode, 2, &[unrelated_base, target_keysym])
+            .unwrap()
+            .check()
+            .unwrap();
+
+        // The lenient, shared lookup (still used unchanged by emergency.rs) finds it
+        // anywhere in the row — proving this really is the ambiguous case, not simply
+        // an absent one.
+        assert_eq!(
+            keycode_for_keysym(&conn, target_keysym),
+            Some(keycode),
+            "sanity: the lenient lookup must still find it at the non-base position"
+        );
+
+        // The conservative, Drive-only lookup must refuse it.
+        assert_eq!(
+            keycode_for_unshifted_keysym(&conn, target_keysym),
+            None,
+            "a keysym only available at a non-base position must never resolve"
+        );
+        assert_eq!(
+            resolve_combo(&conn, &["z".to_string()]),
+            Err("COMBINATION_UNSUPPORTED"),
+            "resolve_combo must reject a combo that would require an implicit modifier"
+        );
+
+        // Restore the original mapping so no other test sharing this Xvfb display is
+        // affected.
+        conn.change_keyboard_mapping(1, keycode, 1, &[target_keysym])
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            resolve_combo(&conn, &["z".to_string()]),
+            Ok(vec![keycode]),
+            "sanity: restored, 'z' resolves normally again"
         );
     }
 }

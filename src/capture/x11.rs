@@ -1078,6 +1078,17 @@ impl X11 {
                     break;
                 }
             }
+            // Review fix (round 2, finding 2): re-checked immediately after the
+            // focus/foreign-input queries and before THIS key's own Press — mirrors
+            // `act_click`'s own pattern of re-checking `cancel()` right before
+            // BUTTON_PRESS, not only once at the top of the iteration.
+            if cancel() {
+                press_error = Some(ActuationFailure {
+                    code: "ACTION_CANCELLED",
+                    physical_effect: !self.held.is_empty(),
+                });
+                break;
+            }
             self.held.push(HeldEntry {
                 kind: HeldKind::Key,
                 held: Held::Uncertain(code),
@@ -1119,24 +1130,18 @@ impl X11 {
         // Release is unconditional and in REVERSE order from here (review condition 3)
         // — never gated by cancel or focus. A key left pressed is strictly worse than a
         // combo whose focus moved after the press.
-        for _ in 0..resolved.len() {
-            let Some(entry) = self.held.last().cloned() else {
-                break;
-            };
-            match self.send_event(KEY_RELEASE_EVENT, entry.held.code(), root, 0, 0) {
-                Ok(()) => {
-                    self.held.pop();
-                }
-                Err(err) => {
-                    if let Some(last) = self.held.last_mut() {
-                        last.held = last.held.to_uncertain();
-                    }
-                    return Err(ActuationFailure {
-                        code: err,
-                        physical_effect: true,
-                    });
-                }
-            }
+        //
+        // Review fix (round 2, finding 3): reuses `release_owned`, which attempts EVERY
+        // one of this owner's entries (even after one fails), rather than stopping at
+        // the first failure. A release failure on one key must never leave an EARLIER
+        // (or later, since this iterates in reverse) key pressed unnecessarily just
+        // because a different key's release didn't confirm — only the entries whose
+        // release genuinely could not be confirmed remain, each still `Uncertain`.
+        if !self.release_owned(|entry| entry.owner == owner) {
+            return Err(ActuationFailure {
+                code: "ACTION_UNCERTAIN",
+                physical_effect: true,
+            });
         }
         Ok(())
     }
@@ -1810,6 +1815,48 @@ mod xvfb_tests {
             drop(fixture);
         }
 
+        // Review fix (round 2, finding 2): a cancellation landing in the exact window
+        // after the focus/foreign-input checks but before THIS key's own Press must
+        // abort cleanly, with physical_effect: false — nothing has been sent yet for
+        // this key, and (being the FIRST key) nothing was held from before either.
+        #[test]
+        fn a_cancellation_right_before_the_first_press_aborts_before_sending_anything() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            // `cancel()`'s call sequence inside `act_key`, for a 2-key combo, before any
+            // key is pressed: (1) top-of-function, (2) post-resolve_combo, (3) loop-top
+            // for the first key. Only the 4th call is the one THIS fix adds, right
+            // before the first key's own Press — staying `false` through call 3 and
+            // `true` from call 4 onward lands the cancellation in exactly that window.
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let cancel = || calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3;
+
+            let result = x11.act_key(&ctrl_k(), "owner-a", &cancel);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "ACTION_CANCELLED",
+                    physical_effect: false,
+                }),
+                "a cancellation before the first Press must report nothing was sent"
+            );
+            assert!(
+                x11.held.is_empty(),
+                "the first key must never have been pushed into `held` at all"
+            );
+            assert!(
+                calls.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+                "sanity: the new cancel() check right before Press must actually have been reached"
+            );
+        }
+
         // Review condition 2: a REAL foreign key already physically held must block the
         // combo before anything of ours is sent — and must not be confused with a key
         // this combo itself is about to press.
@@ -1853,13 +1900,13 @@ mod xvfb_tests {
                 .unwrap();
         }
 
-        // Review condition 3: a release failure must leave ONLY the affected key(s)
-        // Uncertain, block new actions until resolved, and `release_all` must still be
-        // able to resolve it for real afterward — covering keys exactly like the
-        // existing button tests above.
+        // Review condition 3 / round 2 finding 3: a release failure on ONE key must
+        // never leave ANOTHER key pressed unnecessarily just because of it —
+        // `release_owned` attempts every one of this owner's entries regardless of an
+        // earlier failure. Only the entry whose own release genuinely could not be
+        // confirmed remains, `Uncertain`, blocking new actions until resolved.
         #[test]
-        fn a_release_failure_leaves_keys_uncertain_and_blocks_new_actions_until_release_all_resolves_it()
-         {
+        fn a_release_failure_on_one_key_never_leaves_another_key_pressed_unnecessarily() {
             let Some(display) = xvfb_ready() else {
                 eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
                 return;
@@ -1869,25 +1916,50 @@ mod xvfb_tests {
             let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
             set_focus(&x11.conn, window);
 
+            let codes = crate::keysyms::resolve_combo(&x11.conn, &ctrl_k()).unwrap();
+            let (ctrl_code, k_code) = (codes[0], codes[1]);
+
             // Event order for a 2-key combo: Press ctrl (1), Press k (2), Release k (3,
-            // reverse order), Release ctrl (4). Fail the release of k specifically.
+            // reverse order, synthetically FAILED), Release ctrl (4, real — must still
+            // be attempted and must still succeed).
             x11.force_send_failure_in(3);
             let result = x11.act_key(&ctrl_k(), "owner-a", &|| false);
             assert_eq!(
                 result,
                 Err(ActuationFailure {
-                    code: "INTERNAL",
+                    code: "ACTION_UNCERTAIN",
                     physical_effect: true,
                 })
             );
             assert_eq!(
                 x11.held.len(),
-                2,
-                "both keys must still be accounted for — one Uncertain, one never attempted"
+                1,
+                "ctrl's release must have been attempted and confirmed despite k's failing — \
+                 only k may remain"
             );
-            assert!(x11.is_key_held_by("owner-a"));
+            assert_eq!(
+                x11.held[0].held.code(),
+                k_code,
+                "the retained entry must be k, not ctrl"
+            );
+            assert_ne!(
+                x11.held[0].held.code(),
+                ctrl_code,
+                "ctrl must never be left pressed just because k's release failed"
+            );
+            // Confirmed at the real X11 level too, not just our own bookkeeping.
+            let keymap = x11.conn.query_keymap().unwrap().reply().unwrap().keys;
+            let is_down = |code: u8| keymap[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+            assert!(
+                !is_down(ctrl_code),
+                "ctrl must be genuinely released on the real server"
+            );
+            assert!(
+                is_down(k_code),
+                "k's press was real and its failed release never landed"
+            );
 
-            // A pending retention (even just one of two) must block every new action.
+            // A pending retention must still block every new action.
             assert_eq!(
                 x11.act_key(&ctrl_k(), "owner-a", &|| false),
                 Err(ActuationFailure {
@@ -1896,13 +1968,14 @@ mod xvfb_tests {
                 })
             );
 
-            // A real release_all (no synthetic failure armed anymore) must resolve both.
+            // A real release_all (no synthetic failure armed anymore) must resolve it.
             assert!(x11.release_all("owner-a"));
             assert!(x11.held.is_empty());
         }
 
         // Review condition 3: the global, ownership-agnostic emergency release must
-        // cover retained KEYS exactly like it already covers buttons.
+        // cover retained KEYS exactly like it already covers buttons — exercised here
+        // against whatever a release failure leaves behind.
         #[test]
         fn emergency_release_also_releases_a_retained_key_regardless_of_owner() {
             let Some(display) = xvfb_ready() else {
@@ -1915,16 +1988,17 @@ mod xvfb_tests {
             set_focus(&x11.conn, window);
 
             // Event order: Press ctrl (1), Press k (2), Release k (3, failed), Release
-            // ctrl (never reached — the function returns on the first release failure).
+            // ctrl (4, real — succeeds, since `release_owned` tries every entry).
             x11.force_send_failure_in(3);
             let result = x11.act_key(&ctrl_k(), "owner-a", &|| false);
             assert_eq!(
                 result,
                 Err(ActuationFailure {
-                    code: "INTERNAL",
+                    code: "ACTION_UNCERTAIN",
                     physical_effect: true,
                 })
             );
+            assert_eq!(x11.held.len(), 1, "only k should remain retained");
             assert!(x11.is_key_held_by("owner-a"));
 
             assert!(

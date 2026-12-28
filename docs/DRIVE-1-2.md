@@ -145,6 +145,67 @@ queda fuera de esta entrega — requeriría su propio diseño de autorización e
 - Sin validación física adicional en escritorio real — esta entrega no toca la parada de
   emergencia ni el mecanismo de rearme.
 
+## Segunda ronda de correcciones tras revisión del PR #5 (antes de mergear)
+
+Cuatro ajustes concretos sobre el mismo commit, sin ampliar el alcance de 1.2a.
+
+### 1. Resolución conservadora del keymap
+
+`keycode_for_keysym` (compartida con `emergency.rs`) acepta una coincidencia en
+**cualquier posición** de la fila del keymap — incluida una que solo se produciría con
+un modificador o grupo de teclado ya activo (Shift, AltGr, un cambio de distribución).
+`act_key` nunca sintetiza ninguno de esos (fuera de alcance hasta la escritura de texto,
+1.2b), así que aceptar una coincidencia así enviaría silenciosamente el símbolo
+EQUIVOCADO. Nueva función `keycode_for_unshifted_keysym`, usada exclusivamente por
+`resolve_combo`, que solo acepta una coincidencia en la **primera posición** de la fila
+(el símbolo base, sin modificar). `emergency.rs::discover_escape_keycode` sigue usando la
+función original sin cambios — Escape nunca depende de un modificador en ninguna
+distribución real, así que esto no altera su comportamiento; ambas funciones coexisten
+deliberadamente, cada una para su propio caso de uso. Nueva regresión Xvfb real
+(`keysyms::xvfb_tests`): remapea un keycode real para que su keysym objetivo solo exista
+en la segunda posición de su fila, confirma que la función original SÍ lo encuentra
+(prueba de que es un caso genuinamente ambiguo, no simplemente ausente) y que la función
+conservadora lo rechaza, y restaura el keymap al terminar.
+
+### 2. Comprobación de cancelación antes de cada Press
+
+`act_key` comprobaba `cancel()` al inicio de cada iteración, pero no de nuevo entre las
+consultas de foco/entrada ajena y el propio Press — ventana en la que una parada podía
+aterrizar sin que la siguiente tecla se cancelara a tiempo. Añadida una comprobación
+adicional, en el mismo punto donde `act_click` ya comprueba `cancel()` justo antes de su
+propio `BUTTON_PRESS`. Nueva regresión determinista: un `cancel` basado en un contador de
+llamadas que permanece `false` hasta la llamada exacta que esta corrección añade,
+confirmando que la combinación aborta sin enviar nada (`physical_effect: false`) y sin
+dejar ninguna tecla en `held`.
+
+### 3. El bucle de liberación final reutiliza `release_owned`
+
+El bucle de liberación normal (tras una combinación exitosa) retornaba en el primer
+fallo de liberación, dejando sin intentar la liberación de las demás teclas retenidas —
+un fallo al liberar la tecla final podía dejar un modificador físicamente pulsado sin
+necesidad. Ahora reutiliza `release_owned` (el mismo helper que ya usan
+`release_all`/`emergency_release`), que intenta liberar **todas** las entradas propias en
+orden inverso incluso si alguna falla, dejando únicamente las que genuinamente no
+pudieron confirmarse. Devuelve `ACTION_UNCERTAIN` cuando corresponde. Prueba existente
+actualizada (`a_release_failure_on_one_key_never_leaves_another_key_pressed_unnecessarily`)
+para confirmar, con una comprobación directa de `QueryKeymap` contra el servidor real,
+que un fallo al liberar K ya no deja Ctrl pulsado innecesariamente.
+
+### 4. Exclusión de Ctrl+Alt+F1–F12
+
+Añadido el rango completo (el atajo clásico de cambio de consola virtual en Linux) a la
+exclusión de atajos globales, como una comprobación de rango en vez de doce entradas
+literales en la tabla. La lista sigue siendo honestamente no exhaustiva — documentado sin
+cambios respecto a la primera versión de este documento.
+
+### Validación de esta ronda
+
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- Regresión completa Rust + Xvfb + cliente real de AIVOR CLI (24 pruebas): cero
+  regresión sobre la primera versión de esta entrega.
+- Sin cambios de alcance, sin rediseño — las cuatro correcciones son estrictamente
+  internas a `act_key` y `keysyms.rs`.
+
 ## Archivos de esta entrega
 
 **Nuevo**: `src/keysyms.rs`, `tests/x11_key_fixture.py`, este documento.
