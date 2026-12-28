@@ -11,17 +11,35 @@ El roadmap original (congelado en el plan de Drive 1.1) agrupaba teclado y escri
 texto en un único "Drive 1.1d". Tras revisión, se subdivide en entregas más pequeñas y
 revisables por separado:
 
-- **Drive 1.2a (este documento)**: pulsación de teclas individuales y combinaciones
+- **Drive 1.2a (cerrado, mergeado)**: pulsación de teclas individuales y combinaciones
   (atajos tipo Ctrl+C, Ctrl+Alt+K) — sin escritura de texto arbitrario.
-- **Drive 1.2b (futura)**: escritura de texto, que exige mapeo completo de keysyms del
-  layout vigente y síntesis transitoria de Shift — superficie de riesgo distinta,
-  deliberadamente fuera de esta entrega.
+- **Drive 1.2b (cerrado, mergeado)**: escritura de texto (`act_type`), que exige mapeo
+  completo de keysyms del layout vigente y síntesis transitoria de Shift — superficie de
+  riesgo distinta, deliberadamente separada de 1.2a.
+- **Drive 2.1a**: compatibilidad IPC — AIVOR CLI tolera las capacidades de actuación
+  reales de Ultra sin habilitar ninguna herramienta nueva.
+- **Drive 2.1b**: primera herramienta nativa de actuación en AIVOR CLI y su política de
+  autorización.
+- **Drive 2.1c**: validación de percepción, acción y verificación con un modelo real.
 - **Drive 1.2c (futura)**: scroll.
 - **Drive 1.3 (futura)**: actuación semántica AT-SPI (`act_invoke`), con su propia
   revalidación de identidad de elemento.
+- **Drive 2.2 (futura)**: bucle autónomo completo.
 
-Cero cambios en `AIVOR_CLI/` ni Runtime 2.2. Comportamiento por defecto (Vision-only, sin
-`--enable-actuation`) intacto.
+### Reordenación tras Drive 1.2b
+
+El orden original seguía ampliando el actuador (1.2c → 1.3) antes de integrar nada de
+eso con AIVOR CLI. Se decidió invertir ese orden: adelantar Drive 2.1 (a/b/c) —
+compatibilidad IPC, primera herramienta real y validación con un modelo real — antes de
+seguir ampliando la superficie del actuador con scroll (1.2c) y AT-SPI (1.3).
+Motivación: descubrir cualquier problema de integración real (percepción, autorización,
+verificación end-to-end con un modelo real) contra la superficie ya construida (clic,
+movimiento, teclado, texto) antes de invertir más trabajo en ampliarla todavía más.
+Ninguna entrega se elimina ni se renumera — solo cambia el ORDEN de ejecución.
+
+Drive 2.1a es la primera entrega de esta serie en tocar `AIVOR_CLI/` — Drive 1.2c y 1.3,
+cuando se retomen, seguirán sin tocarlo, igual que hasta ahora. Comportamiento por
+defecto (Vision-only, sin `--enable-actuation`) intacto en todas las entregas.
 
 ## Diseño
 
