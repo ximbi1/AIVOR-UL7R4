@@ -182,6 +182,14 @@ fn real_ultra_ipc_js_client_accepts_capabilities_from_a_service_started_without_
 // whole point of this regression). Reuses `tests/x11_fixture.py`, the same GTK lab
 // window `tests/xvfb_e2e.py` already uses for its own real-X11 compatibility check.
 //
+// Review fix: beyond `authorized()` not throwing, this also performs a genuine CAPTURE
+// authorize (the `"authorize"` control op — never `"authorize_actuation"`, a distinct
+// op this test never sends), then a real `observe()` and confirms a real frame comes
+// back, then `release()`s it — proving the full capture round trip, not merely that the
+// capabilities handshake tolerates the new fields. No actuation authorization is ever
+// requested and no `act_*` operation is ever sent — this test only proves Vision keeps
+// working, never exercises actuation itself.
+//
 // What this test deliberately does NOT attempt: triggering a GENUINE emergency stop.
 // `emergency.rs`'s physical/synthetic classification (see
 // `the_real_monitor_ignores_a_double_escape_delivered_via_xtest`) rejects any
@@ -251,6 +259,7 @@ fn real_ultra_ipc_js_client_accepts_a_genuinely_actuation_capable_service_under_
     let client_literal =
         serde_json::to_string(aivor_cli.join("src/ultra-ipc.js").to_str().unwrap()).unwrap();
     let socket_literal = serde_json::to_string(guard.socket.to_str().unwrap()).unwrap();
+    let token_literal = serde_json::to_string(TOKEN).unwrap();
     let script = format!(
         "const net = require('net');\n\
          const {{ connectUltra }} = require({client_literal});\n\
@@ -306,6 +315,33 @@ fn real_ultra_ipc_js_client_accepts_a_genuinely_actuation_capable_service_under_
          \x20\x20if (captureAuthorized !== false) {{\n\
          \x20\x20\x20\x20throw new Error('expected captureAuthorized === false (no grant issued to this session), got ' + captureAuthorized);\n\
          \x20\x20}}\n\
+         \x20\x20\n\
+         \x20\x20// Review fix: authorize CAPTURE only (the 'authorize' control op), never\n\
+         \x20\x20// actuation ('authorize_actuation' is a distinct op — see src/server.rs —\n\
+         \x20\x20// and is deliberately never sent here, and no act_* op is ever sent), then\n\
+         \x20\x20// confirm the real client performs a genuine capture end to end: a real\n\
+         \x20\x20// frame is received and its resources are released afterward.\n\
+         \x20\x20const control = net.createConnection({socket_literal});\n\
+         \x20\x20await new Promise((resolve, reject) => {{ control.once('connect', resolve); control.once('error', reject); }});\n\
+         \x20\x20writeFrame(control, {{ version: 1, id: 'c1', hello: {{ role: 'control', token: {token_literal} }} }});\n\
+         \x20\x20await readFrame(control);\n\
+         \x20\x20writeFrame(control, {{ version: 1, id: 'c2', control: 'authorize', params: {{ sessionId: session.sessionId }} }});\n\
+         \x20\x20const grant = await readFrame(control);\n\
+         \x20\x20control.destroy();\n\
+         \x20\x20if (grant.ok !== true) {{\n\
+         \x20\x20\x20\x20throw new Error('capture authorize control op failed: ' + JSON.stringify(grant));\n\
+         \x20\x20}}\n\
+         \x20\x20\n\
+         \x20\x20const frame = await session.observe();\n\
+         \x20\x20if (!frame || typeof frame.frameId !== 'string' || !(frame.bytes instanceof Buffer) || frame.bytes.length < 4) {{\n\
+         \x20\x20\x20\x20throw new Error('expected a real captured frame, got ' + JSON.stringify(frame));\n\
+         \x20\x20}}\n\
+         \x20\x20\n\
+         \x20\x20const released = await session.release(frame.frameId);\n\
+         \x20\x20if (released?.code) {{\n\
+         \x20\x20\x20\x20throw new Error('expected release_frame to succeed, got ' + JSON.stringify(released));\n\
+         \x20\x20}}\n\
+         \x20\x20\n\
          \x20\x20session.close();\n\
          \x20\x20process.exit(0);\n\
          }})().catch(error => {{\n\
