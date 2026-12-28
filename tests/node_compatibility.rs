@@ -23,7 +23,7 @@
 // successfully) rather than failing a build that simply doesn't have the sibling repo.
 
 use std::{
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -166,6 +166,167 @@ fn real_ultra_ipc_js_client_accepts_capabilities_from_a_service_started_without_
         "the real AIVOR CLI ultra-ipc.js client rejected this service's capabilities response \
          (started without --enable-actuation, which must be behaviorally identical to an \
          unmodified Vision-only service) — stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+// Drive 2.1a: the test above proves the real client tolerates a Vision-only service.
+// This proves the other direction — a service genuinely capable of actuation (real X11
+// backend bound to a real Xvfb window, `--enable-actuation`, healthy emergency monitor)
+// must still be accepted by the SAME unmodified real client, with `capabilities`
+// GENUINELY reporting `actuationSupported: true` (not merely "the flag was passed" — a
+// Fixture backend with `--enable-actuation` would still report `false`, since
+// `actuation_physically_available()` also requires a real `x11` backend and a healthy
+// monitor; asserting the value explicitly, not just that the client didn't throw, is the
+// whole point of this regression). Reuses `tests/x11_fixture.py`, the same GTK lab
+// window `tests/xvfb_e2e.py` already uses for its own real-X11 compatibility check.
+//
+// What this test deliberately does NOT attempt: triggering a GENUINE emergency stop.
+// `emergency.rs`'s physical/synthetic classification (see
+// `the_real_monitor_ignores_a_double_escape_delivered_via_xtest`) rejects any
+// XTest-sourced event as non-physical, unconditionally and by design — no script,
+// `xdotool`, or other automation running under Xvfb can produce an event this monitor
+// will ever treat as a real double-Escape. A genuine stop has only ever been exercised
+// via real physical input in a real XFCE session (`docs/DRIVE-1-1.md`, "Validación
+// física real"). "Vision keeps working during an active emergency stop" is instead
+// covered by two OTHER real pieces of evidence, deliberately not duplicated here:
+// AIVOR CLI's own `test/fast-vision.test.js` already proves the full
+// `desktop_observe`/`runFastVision` path completes end to end when `capabilities`
+// reports `emergencyStopped: true` (mocked at the IPC layer, since this process-level
+// test cannot simulate it for real either), and the capture/observe code path in this
+// crate is structurally independent of the actuation/emergency-stop machinery — never
+// gated by `EmergencyState` anywhere in `src/server.rs`'s `observe`/`inspect` handlers.
+#[test]
+fn real_ultra_ipc_js_client_accepts_a_genuinely_actuation_capable_service_under_real_x11() {
+    let Some(aivor_cli) = locate_aivor_cli() else {
+        eprintln!(
+            "skipping: no AIVOR CLI checkout found (set AIVOR_CLI_PATH or place a sibling \
+             ../AIVOR_CLI directory) — this is an optional cross-repository compatibility \
+             check, not a hard requirement of this repository's own test suite"
+        );
+        return;
+    };
+    if std::env::var("AIVOR_TEST_XVFB").ok().as_deref() != Some("1") {
+        eprintln!(
+            "skipping: requires AIVOR_TEST_XVFB=1 under xvfb-run/dbus-run-session (see \
+             docs/VISION-3.md) — a real X11 backend needs a real, if virtual, X server"
+        );
+        return;
+    }
+    let Some(display) = std::env::var("DISPLAY").ok().filter(|d| d.starts_with(':')) else {
+        eprintln!("skipping: DISPLAY is not set to a local X11 display");
+        return;
+    };
+
+    let fixture = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/x11_fixture.py"))
+        .args(["300", "100", "window"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn GTK fixture — requires python3 + PyGObject + Gtk3");
+    struct FixtureGuard(Child);
+    impl Drop for FixtureGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut fixture_guard = FixtureGuard(fixture);
+    let mut stdout = BufReader::new(fixture_guard.0.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .expect("fixture stdout closed unexpectedly");
+    let window: u64 = serde_json::from_str::<serde_json::Value>(line.trim())
+        .expect("fixture emitted invalid JSON")["window"]
+        .as_u64()
+        .expect("fixture announcement missing window id");
+    drop(stdout);
+
+    let mut guard =
+        ServiceGuard::spawn(&["--x11", &display, &window.to_string(), "--enable-actuation"]);
+    guard.wait_for_socket();
+
+    let client_literal =
+        serde_json::to_string(aivor_cli.join("src/ultra-ipc.js").to_str().unwrap()).unwrap();
+    let socket_literal = serde_json::to_string(guard.socket.to_str().unwrap()).unwrap();
+    let script = format!(
+        "const net = require('net');\n\
+         const {{ connectUltra }} = require({client_literal});\n\
+         function readFrame(socket) {{\n\
+         \x20\x20return new Promise(resolve => {{\n\
+         \x20\x20\x20\x20let buf = Buffer.alloc(0);\n\
+         \x20\x20\x20\x20function onData(chunk) {{\n\
+         \x20\x20\x20\x20\x20\x20buf = Buffer.concat([buf, chunk]);\n\
+         \x20\x20\x20\x20\x20\x20if (buf.length < 4) return;\n\
+         \x20\x20\x20\x20\x20\x20const size = buf.readUInt32BE();\n\
+         \x20\x20\x20\x20\x20\x20if (buf.length < 4 + size) return;\n\
+         \x20\x20\x20\x20\x20\x20socket.off('data', onData);\n\
+         \x20\x20\x20\x20\x20\x20resolve(JSON.parse(buf.subarray(4, 4 + size)));\n\
+         \x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20socket.on('data', onData);\n\
+         \x20\x20}});\n\
+         }}\n\
+         function writeFrame(socket, value) {{\n\
+         \x20\x20const body = Buffer.from(JSON.stringify(value));\n\
+         \x20\x20const prefix = Buffer.alloc(4);\n\
+         \x20\x20prefix.writeUInt32BE(body.length);\n\
+         \x20\x20socket.write(Buffer.concat([prefix, body]));\n\
+         }}\n\
+         (async () => {{\n\
+         \x20\x20// Raw check FIRST: `capabilities` must GENUINELY report\n\
+         \x20\x20// actuationSupported === true under this real X11/Xvfb backend with\n\
+         \x20\x20// --enable-actuation and a healthy emergency monitor — not merely that\n\
+         \x20\x20// the real client tolerates whatever value happens to come back. The\n\
+         \x20\x20// monitor thread negotiates XInput2 asynchronously after the socket is\n\
+         \x20\x20// already accepting connections, so this polls briefly rather than\n\
+         \x20\x20// checking exactly once.\n\
+         \x20\x20let actuationSupported;\n\
+         \x20\x20for (let attempt = 0; attempt < 100; attempt++) {{\n\
+         \x20\x20\x20\x20const raw = net.createConnection({socket_literal});\n\
+         \x20\x20\x20\x20await new Promise((resolve, reject) => {{ raw.once('connect', resolve); raw.once('error', reject); }});\n\
+         \x20\x20\x20\x20writeFrame(raw, {{ version: 1, id: '1', hello: {{ role: 'observer' }} }});\n\
+         \x20\x20\x20\x20await readFrame(raw);\n\
+         \x20\x20\x20\x20writeFrame(raw, {{ version: 1, id: '2', op: 'capabilities', params: {{}} }});\n\
+         \x20\x20\x20\x20const capabilities = await readFrame(raw);\n\
+         \x20\x20\x20\x20raw.destroy();\n\
+         \x20\x20\x20\x20actuationSupported = capabilities.result?.actuationSupported;\n\
+         \x20\x20\x20\x20if (actuationSupported === true) break;\n\
+         \x20\x20\x20\x20await new Promise(resolve => setTimeout(resolve, 25));\n\
+         \x20\x20}}\n\
+         \x20\x20if (actuationSupported !== true) {{\n\
+         \x20\x20\x20\x20throw new Error('expected actuationSupported === true under a real X11 backend with --enable-actuation, got ' + actuationSupported);\n\
+         \x20\x20}}\n\
+         \x20\x20\n\
+         \x20\x20// Now the REAL, unmodified client: authorized() must still resolve\n\
+         \x20\x20// without throwing now that actuation is genuinely available.\n\
+         \x20\x20const session = await connectUltra({socket_literal}, 'x11');\n\
+         \x20\x20const captureAuthorized = await session.authorized();\n\
+         \x20\x20if (captureAuthorized !== false) {{\n\
+         \x20\x20\x20\x20throw new Error('expected captureAuthorized === false (no grant issued to this session), got ' + captureAuthorized);\n\
+         \x20\x20}}\n\
+         \x20\x20session.close();\n\
+         \x20\x20process.exit(0);\n\
+         }})().catch(error => {{\n\
+         \x20\x20console.error(error);\n\
+         \x20\x20process.exit(1);\n\
+         }});\n"
+    );
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node must be available to run this compatibility check");
+
+    // Both `guard` and `fixture_guard` are dropped at the end of this scope regardless
+    // of the assertion outcome below (including on panic).
+    assert!(
+        output.status.success(),
+        "the real AIVOR CLI ultra-ipc.js client rejected a genuinely actuation-capable \
+         service's capabilities response, or the service failed to report \
+         actuationSupported: true for real — stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
