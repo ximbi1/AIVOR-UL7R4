@@ -293,6 +293,219 @@ fn active_group_is_base<C: Connection>(conn: &C) -> Option<bool> {
     Some(state.group == xkb::Group::M1)
 }
 
+// Drive 1.2b: text typing (`act_type`). Builds on the group-base precondition above by
+// adding exactly one more level (Shift) and a fixed, closed character range — no
+// dead-key composition, no AltGr/level 3, no layout/group synthesis, no clipboard, no
+// keymap modification.
+
+/// X11 keysyms for printable ASCII (`0x20..=0x7e`) and the Latin-1 Supplement
+/// (`0xa0..=0xff`) are numerically IDENTICAL to the character's own Unicode scalar
+/// value (X11/keysymdef.h) — this covers the Spanish/Catalan alphabet (`ñ`, `Ñ`, `ç`,
+/// `Ç`, `¡`, `¿`, and more) without any per-language table, by asking the live keymap
+/// whether a direct key exists, never by assuming a layout. Anything outside that range
+/// (ASCII control characters, and Unicode beyond Latin-1) is out of scope for this
+/// increment and returns `None`.
+fn keysym_for_char(c: char) -> Option<u32> {
+    match u32::from(c) {
+        cp @ 0x20..=0x7e => Some(cp),
+        cp @ 0xa0..=0xff => Some(cp),
+        _ => None,
+    }
+}
+
+pub const MAX_TYPE_LEN: usize = 64;
+
+/// The shape-only half of `resolve_text`'s validation — length bounds, checkable with
+/// no connection at all. Mirrors `validate_combo_shape`'s separation for the same
+/// reason: proving the rejection is possible before any X server round trip.
+fn validate_text_length(text: &str) -> Result<(), &'static str> {
+    if text.is_empty() || text.chars().count() > MAX_TYPE_LEN {
+        Err("TEXT_UNSUPPORTED")
+    } else {
+        Ok(())
+    }
+}
+
+/// One coherent reading of the live keymap AND modifier mapping (review condition 3,
+/// extended by review round 3): `resolve_text` takes this snapshot ONCE and resolves
+/// every character — and verifies Shift_L's own modifier status — against it, rather
+/// than re-querying per character, and rather than letting the modifier mapping be a
+/// second, independently-fresh read outside the snapshot's own coherence. Kept around
+/// for the rest of `act_type`'s own lifetime (see `ResolvedText`) so every subsequent
+/// Press can confirm the live keymap AND modifier mapping both still match what
+/// resolution actually used — a `SetModifierMapping` mid-string (reassigning which
+/// keycode is Shift, with the keysyms themselves untouched) is exactly as invisible to a
+/// keysym-only comparison as a `ChangeKeyboardMapping` would be to group/lock state
+/// alone. `pub(crate)` and `PartialEq` for exactly that comparison, never read
+/// field-by-field outside this module.
+#[derive(PartialEq)]
+pub(crate) struct KeymapSnapshot {
+    min_keycode: u8,
+    keysyms_per_keycode: usize,
+    keysyms: Vec<u32>,
+    modifier_keycodes: Vec<u8>,
+}
+
+impl KeymapSnapshot {
+    /// Confirms `keycode` is wired as the `Shift` modifier within THIS snapshot's own
+    /// modifier mapping (review finding: resolving `Shift_L`'s KEYSYM alone is not
+    /// enough — a keymap could, in principle, label a key `Shift_L` without the
+    /// server's own modifier mapping ever treating it as Shift). `GetModifierMapping`
+    /// groups keycodes into 8 fixed-size blocks (`Shift`, `Lock`, `Control`,
+    /// `Mod1`..`Mod5`, in that order); `Shift`'s block is always the first
+    /// `len / 8` entries.
+    fn keycode_is_shift_modifier(&self, keycode: u8) -> bool {
+        let shift_group_len = self.modifier_keycodes.len() / 8;
+        self.modifier_keycodes
+            .get(..shift_group_len)
+            .is_some_and(|group| group.contains(&keycode))
+    }
+}
+
+fn read_keymap_snapshot<C: Connection>(conn: &C) -> Option<KeymapSnapshot> {
+    let setup = conn.setup();
+    let min = setup.min_keycode;
+    let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+    let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
+    let per = usize::from(reply.keysyms_per_keycode);
+    if per == 0 {
+        return None;
+    }
+    let modifiers = conn.get_modifier_mapping().ok()?.reply().ok()?;
+    Some(KeymapSnapshot {
+        min_keycode: min,
+        keysyms_per_keycode: per,
+        keysyms: reply.keysyms,
+        modifier_keycodes: modifiers.keycodes,
+    })
+}
+
+/// Looks up `keysym` within an already-captured snapshot, returning the keycode and
+/// whether Shift must be held to produce it. Only level 0 (row position 0, unshifted)
+/// and level 1 (row position 1, Shift) of the BASE group are ever considered — the same
+/// position-0-only discipline `keycode_for_unshifted_keysym` applies to combos, extended
+/// by exactly one level since typed text (unlike a combo) must be able to produce
+/// uppercase letters and shifted punctuation. Never looks past level 1: AltGr/level 3
+/// and any other group are out of scope.
+fn lookup_in_snapshot(snapshot: &KeymapSnapshot, keysym: u32) -> Option<(u8, bool)> {
+    snapshot
+        .keysyms
+        .chunks(snapshot.keysyms_per_keycode)
+        .enumerate()
+        .find_map(|(offset, row)| {
+            if row.first() == Some(&keysym) {
+                Some((snapshot.min_keycode + offset as u8, false))
+            } else if row.get(1) == Some(&keysym) {
+                Some((snapshot.min_keycode + offset as u8, true))
+            } else {
+                None
+            }
+        })
+}
+
+/// Confirms the keyboard state is one `lookup_in_snapshot`'s level-0/level-1 reading can
+/// trust: the active XKB group is the base group (the same precondition
+/// `keycode_for_unshifted_keysym` already requires), AND no modifier is currently
+/// latched or locked (review condition 3) — Caps Lock, for instance, silently swaps
+/// which level a bare keypress produces without any Shift held, which would make
+/// `act_type` type the wrong case without ever knowing it. A latched/locked state is
+/// refused outright (`KEYBOARD_STATE_UNSUPPORTED`), never cleared or compensated for —
+/// this module has no business turning a user's Caps Lock off. `pub(crate)` so
+/// `capture::x11::act_type` can repeat this exact check immediately before every
+/// physical Press, not only once up front.
+///
+/// Known, accepted limitation: `locked_mods != 0` also catches Num Lock (a real keyboard
+/// commonly boots with it ON), which has no bearing on anything `act_type` resolves —
+/// but it is itself locked via a standard XKB "Lock" compat action exactly like Caps
+/// Lock, with no reliable protocol-level way to distinguish "a lock that matters for
+/// text resolution" from "a lock that doesn't" without hcoding in assumptions about
+/// specific modifier names, which this module deliberately avoids elsewhere (see, e.g.,
+/// `keysym_for_char`'s own no-per-layout-assumptions stance). The conservative behavior
+/// is kept for now — `act_type` simply refuses with `KEYBOARD_STATE_UNSUPPORTED` while
+/// Num Lock is on, never touching the user's Num Lock state to work around it — rather
+/// than risk a locked modifier this module failed to recognize silently changing what a
+/// bare keypress produces.
+pub(crate) fn keyboard_state_is_supported<C: Connection>(conn: &C) -> Option<bool> {
+    conn.xkb_use_extension(1, 0).ok()?.reply().ok()?;
+    let state = conn
+        .xkb_get_state(u16::from(xkb::ID::USE_CORE_KBD))
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(
+        state.group == xkb::Group::M1
+            && u16::from(state.latched_mods) == 0
+            && u16::from(state.locked_mods) == 0,
+    )
+}
+
+/// Re-reads the live keymap AND modifier mapping and compares both against `snapshot`
+/// field by field (review finding: `resolve_text` only ever captured them ONCE, but
+/// nothing previously re-checked them — only the XKB group/lock state — before each
+/// subsequent Press; a keymap change via `ChangeKeyboardMapping`, OR a modifier
+/// reassignment via `SetModifierMapping`, mid-string, even with the active group and
+/// lock state both unchanged, would silently invalidate what `resolve_text` already
+/// resolved — the former for every character, the latter specifically for Shift).
+/// `pub(crate)` so `capture::x11::act_type` can call this immediately before every
+/// physical Press, exactly like `keyboard_state_is_supported`.
+pub(crate) fn keymap_matches_live<C: Connection>(
+    conn: &C,
+    snapshot: &KeymapSnapshot,
+) -> Option<bool> {
+    Some(read_keymap_snapshot(conn)? == *snapshot)
+}
+
+/// Resolves an ENTIRE text string before any physical event may be sent for it (same
+/// whole-request-first discipline `resolve_combo` already applies to combinations):
+/// length bounds, the keyboard-state precondition, and every character's keysym→keycode
+/// lookup against a SINGLE keymap snapshot (review condition 3). Any one unresolvable
+/// character rejects the whole string as `TEXT_UNSUPPORTED` — nothing is ever partially
+/// typed because resolution itself failed partway through.
+///
+/// Returns `(snapshot, shift_keycode, chars)`: `chars` is `(keycode, needs_shift)`
+/// pairs in the same order as the string's characters; `shift_keycode` is the keycode
+/// that currently produces `Shift_L` under this SAME snapshot, resolved once and shared
+/// by every character that needs it — `None` only when no character in the string needs
+/// Shift at all. `snapshot` is kept and returned so the caller (`capture::x11::act_type`)
+/// can confirm, immediately before every subsequent Press, that the live keymap still
+/// matches what resolution actually used (review finding: the XKB group/lock-state
+/// precondition alone does not catch a keymap CONTENT change via
+/// `ChangeKeyboardMapping`).
+///
+/// `shift_keycode` resolution requires BOTH: `Shift_L` resolves directly, at level 0 —
+/// if it only appears at level 1, producing it would itself require holding Shift,
+/// which is circular and treated as unsupported rather than guessed around; AND the
+/// resolved keycode is confirmed, via `GetModifierMapping`, to actually be wired as the
+/// `Shift` modifier at the protocol level — a keysym LABEL of `Shift_L` alone is not
+/// proof the server treats that key as Shift (review finding). Either failing rejects
+/// the whole string if any character needs Shift, same as any other unresolvable
+/// character.
+pub type ResolvedText = (KeymapSnapshot, Option<u8>, Vec<(u8, bool)>);
+
+pub fn resolve_text<C: Connection>(conn: &C, text: &str) -> Result<ResolvedText, &'static str> {
+    validate_text_length(text)?;
+    if keyboard_state_is_supported(conn) != Some(true) {
+        return Err("KEYBOARD_STATE_UNSUPPORTED");
+    }
+    let snapshot = read_keymap_snapshot(conn).ok_or("TEXT_UNSUPPORTED")?;
+    let chars: Vec<(u8, bool)> = text
+        .chars()
+        .map(|c| {
+            let keysym = keysym_for_char(c).ok_or("TEXT_UNSUPPORTED")?;
+            lookup_in_snapshot(&snapshot, keysym).ok_or("TEXT_UNSUPPORTED")
+        })
+        .collect::<Result<_, &'static str>>()?;
+    let shift_keycode = if chars.iter().any(|(_, needs_shift)| *needs_shift) {
+        match lookup_in_snapshot(&snapshot, KEYSYM_SHIFT_L) {
+            Some((code, false)) if snapshot.keycode_is_shift_modifier(code) => Some(code),
+            _ => return Err("TEXT_UNSUPPORTED"),
+        }
+    } else {
+        None
+    };
+    Ok((snapshot, shift_keycode, chars))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +678,122 @@ mod tests {
              keysym_for_name to reject"
         );
     }
+
+    // Drive 1.2b: exact boundaries of the two admitted Unicode ranges (printable ASCII
+    // and Latin-1 Supplement) — everything else, including the C0/C1 control ranges
+    // sitting right next to them, must be rejected.
+    #[test]
+    fn keysym_for_char_covers_exactly_printable_ascii_and_latin1_supplement() {
+        assert_eq!(
+            keysym_for_char('\u{1f}'),
+            None,
+            "C0 control, just below space"
+        );
+        assert_eq!(keysym_for_char(' '), Some(0x20));
+        assert_eq!(keysym_for_char('~'), Some(0x7e));
+        assert_eq!(keysym_for_char('\u{7f}'), None, "DEL, just above '~'");
+        assert_eq!(
+            keysym_for_char('\u{9f}'),
+            None,
+            "C1 control, just below NBSP"
+        );
+        assert_eq!(
+            keysym_for_char('\u{a0}'),
+            Some(0xa0),
+            "NBSP, start of Latin-1 Supplement"
+        );
+        assert_eq!(keysym_for_char('ñ'), Some(0xf1));
+        assert_eq!(keysym_for_char('Ñ'), Some(0xd1));
+        assert_eq!(keysym_for_char('ç'), Some(0xe7));
+        assert_eq!(keysym_for_char('¡'), Some(0xa1));
+        assert_eq!(keysym_for_char('¿'), Some(0xbf));
+        assert_eq!(keysym_for_char('\u{ff}'), Some(0xff));
+        assert_eq!(
+            keysym_for_char('\u{100}'),
+            None,
+            "just past Latin-1 Supplement"
+        );
+        assert_eq!(
+            keysym_for_char('á'),
+            Some(0xe1),
+            "resolvable as a keysym — whether the live keymap can actually produce it without a dead key is a separate, connection-dependent question"
+        );
+        assert_eq!(
+            keysym_for_char('€'),
+            None,
+            "outside Latin-1 entirely, not just unmapped on a given layout"
+        );
+    }
+
+    #[test]
+    fn text_length_is_rejected_without_any_connection() {
+        assert_eq!(
+            validate_text_length(""),
+            Err("TEXT_UNSUPPORTED"),
+            "empty text"
+        );
+        assert_eq!(
+            validate_text_length(&"a".repeat(MAX_TYPE_LEN)),
+            Ok(()),
+            "exactly at the limit must be accepted"
+        );
+        assert_eq!(
+            validate_text_length(&"a".repeat(MAX_TYPE_LEN + 1)),
+            Err("TEXT_UNSUPPORTED"),
+            "one over the limit must be rejected"
+        );
+    }
+
+    fn snapshot(per: usize, rows: &[&[u32]]) -> KeymapSnapshot {
+        let mut keysyms = Vec::with_capacity(rows.len() * per);
+        for row in rows {
+            let mut padded = row.to_vec();
+            padded.resize(per, 0);
+            keysyms.extend(padded);
+        }
+        KeymapSnapshot {
+            min_keycode: 8,
+            keysyms_per_keycode: per,
+            keysyms,
+            modifier_keycodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lookup_in_snapshot_finds_level_0_and_level_1_and_nothing_past_them() {
+        let snap = snapshot(
+            4,
+            &[
+                &[u32::from(b'a'), u32::from(b'A'), 0, 0],
+                &[u32::from(b'1'), u32::from(b'!'), u32::from(b'1'), 0],
+            ],
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'a')),
+            Some((8, false)),
+            "level 0 of the first row"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'A')),
+            Some((8, true)),
+            "level 1 of the first row needs Shift"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'1')),
+            Some((9, false)),
+            "level 0 of the second row, even though the same keysym repeats at level 2"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'!')),
+            Some((9, true)),
+            "level 1 of the second row"
+        );
+        assert_eq!(
+            lookup_in_snapshot(&snap, u32::from(b'z')),
+            None,
+            "absent from every row"
+        );
+    }
 }
 
 // Review fix (round 2, finding 1): real Xvfb regression proving `resolve_combo` rejects
@@ -483,6 +812,50 @@ mod xvfb_tests {
             return None;
         }
         std::env::var("DISPLAY").ok().filter(|d| d.starts_with(':'))
+    }
+
+    // Review fix (round 3): captures a single keycode's EXACT original row — its width
+    // (`keysyms_per_keycode`) AND every one of its keysyms, never assumed to be 1 —
+    // and restores it on `Drop`, which Rust runs during an unwinding panic from a failed
+    // `assert!`/`assert_eq!` just as reliably as on a normal return. Without this, a
+    // test that remaps a keycode and then panics on its own assertion would leave the
+    // live keymap permanently corrupted for every Xvfb test that runs afterward in the
+    // same process.
+    struct RestoreKeycodeRow<'c> {
+        conn: &'c RustConnection,
+        keycode: u8,
+        original_per: u8,
+        original_keysyms: Vec<u32>,
+    }
+
+    impl<'c> RestoreKeycodeRow<'c> {
+        fn capture(conn: &'c RustConnection, keycode: u8) -> Self {
+            let reply = conn
+                .get_keyboard_mapping(keycode, 1)
+                .unwrap()
+                .reply()
+                .unwrap();
+            Self {
+                conn,
+                keycode,
+                original_per: reply.keysyms_per_keycode,
+                original_keysyms: reply.keysyms,
+            }
+        }
+    }
+
+    impl Drop for RestoreKeycodeRow<'_> {
+        fn drop(&mut self) {
+            let Ok(cookie) = self.conn.change_keyboard_mapping(
+                1,
+                self.keycode,
+                self.original_per,
+                &self.original_keysyms,
+            ) else {
+                return;
+            };
+            let _ = cookie.check();
+        }
     }
 
     #[test]
@@ -567,6 +940,75 @@ mod xvfb_tests {
             Some(true),
             "Xvfb's default session has no layout switch active, so the base group must \
              report as active"
+        );
+    }
+
+    // Review fix (round 2, finding 2; round 3: now part of the snapshot itself) confirms
+    // `KeymapSnapshot::keycode_is_shift_modifier` against the REAL protocol-level
+    // modifier mapping, not just a keysym label — the real Shift_L key must report
+    // `true`, and an ordinary letter key (never assigned to any modifier) must report
+    // `false`.
+    #[test]
+    fn keycode_is_shift_modifier_confirms_the_real_shift_key_and_rejects_an_ordinary_one() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+            return;
+        };
+        let (conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+        let snap = read_keymap_snapshot(&conn).unwrap();
+
+        let shift_code = keycode_for_keysym(&conn, KEYSYM_SHIFT_L)
+            .expect("the real keymap must have a Shift_L key");
+        assert!(
+            snap.keycode_is_shift_modifier(shift_code),
+            "the real Shift_L keycode must be confirmed as the Shift modifier"
+        );
+
+        let a_code = keycode_for_keysym(&conn, u32::from(b'a'))
+            .expect("the real keymap must be able to produce 'a'");
+        assert!(
+            !snap.keycode_is_shift_modifier(a_code),
+            "an ordinary letter key must never be confirmed as a modifier"
+        );
+    }
+
+    // Review fix (round 2, finding 2): if Shift_L is only available at level 1 of its
+    // OWN keycode — producing it would itself require holding Shift, which is circular —
+    // `resolve_text` must reject the whole string rather than guess around it, even
+    // though the server's modifier mapping still treats that keycode as Shift.
+    #[test]
+    fn resolve_text_rejects_an_ambiguous_shift_l_mapping_before_sending_anything() {
+        let Some(display) = xvfb_ready() else {
+            eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+            return;
+        };
+        let (conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+
+        let shift_code = keycode_for_keysym(&conn, KEYSYM_SHIFT_L)
+            .expect("the real keymap must have a Shift_L key");
+        // Captures the EXACT original row (width and every keysym) and restores it on
+        // `Drop` — including if the assertion below panics — rather than a manual
+        // restore that a panic would skip entirely.
+        let restore = RestoreKeycodeRow::capture(&conn, shift_code);
+        conn.change_keyboard_mapping(1, shift_code, 2, &[u32::from(b'q'), KEYSYM_SHIFT_L])
+            .unwrap()
+            .check()
+            .unwrap();
+
+        assert_eq!(
+            resolve_text(&conn, "A").map(|_| ()),
+            Err("TEXT_UNSUPPORTED"),
+            "Shift_L only available at level 1 of its own key must be rejected, not \
+             guessed around"
+        );
+
+        // Explicit, deterministic restore before the sanity check below (rather than
+        // waiting for scope exit) — `Drop` still covers the case where the assertion
+        // above panics instead of reaching here.
+        drop(restore);
+        assert!(
+            resolve_text(&conn, "A").is_ok(),
+            "sanity: restored, Shift resolves again"
         );
     }
 }

@@ -280,3 +280,283 @@ nuevo módulo), `docs/IPC-v1.md` (contrato normativo de `act_key`).
 **Sin tocar**: cualquier fichero de `AIVOR_CLI/`, cualquier fichero de Runtime 2.2,
 `docs/DRIVE-1-1.md` (registro histórico de 1.1a–1.1c), `THIRD_PARTY_NOTICES.md`. Sin
 escritura de texto, scroll ni actuación AT-SPI.
+
+# Drive 1.2b — Escritura de texto (`act_type`)
+
+## Contexto
+
+Drive 1.2a (`act_key`) está cerrado y mergeado: combinaciones de teclas cerradas
+(`["ctrl","c"]`-style), resolución conservadora de keymap limitada a la posición base
+(nivel 0, grupo base), sin ningún tipo de síntesis de modificador salvo los literalmente
+nombrados en la combinación. El propio contrato de 1.2a ya anotaba que la escritura de
+texto arbitrario, que exige mapear el layout vigente y sintetizar Shift de forma
+transitoria, quedaba diferida a esta entrega.
+
+El objetivo de 1.2b es `act_type`: escribir una cadena de texto carácter a carácter
+contra la ventana vinculada, resolviendo cada carácter contra el layout **realmente
+activo** (sin asumir ningún idioma ni layout concreto, sin modificar el keymap, sin
+portapapeles), sintetizando Shift solo cuando ese carácter lo requiera, con la misma
+disciplina de seguridad ya probada en `act_key` (foco, entrada ajena, retención nunca
+silenciosa, cancelación cooperativa, parada de emergencia) aplicada por carácter en vez
+de por combinación.
+
+## Diseño
+
+### 1. Resolución de caracteres según el layout activo
+
+Los keysyms X11 para ASCII imprimible (`0x20`–`0x7e`) y Latin-1 Suplementario
+(`0xa0`–`0xff`) son idénticos a su valor Unicode (`keysyms.rs::keysym_for_char`). Esto
+cubre de forma nativa el alfabeto español y catalán básico (`ñ`/`Ñ`, `ç`/`Ç`, `¡`, `¿`,
+`·`, etc.) sin ninguna tabla por idioma: cada carácter se traduce a su keysym por
+igualdad numérica y se pregunta al keymap **real y vigente** (una única lectura
+coherente, `KeymapSnapshot`, tomada una sola vez para toda la cadena) si existe una
+tecla directa para él, en el nivel 0 (sin modificar) o el nivel 1 (con Shift) del grupo
+base — nunca más allá. Ningún carácter fuera de ese rango Unicode se intenta siquiera.
+
+### 2. Precondición de estado de teclado completo
+
+Antes de resolver nada, `keysyms::keyboard_state_is_supported` exige, vía la extensión
+XKB: el grupo activo es el grupo base (misma precondición que `act_key` ya exige para
+`keycode_for_unshifted_keysym`), **y** ningún modificador está bloqueado o enganchado
+(`locked_mods`/`latched_mods` a cero) — Bloq Mayús, por ejemplo, invertiría en silencio
+qué nivel produce una pulsación sin que se pulse ningún Shift nuestro. Un estado no
+soportado se **rechaza** (`KEYBOARD_STATE_UNSUPPORTED`), nunca se modifica ni se
+compensa — este módulo no apaga el Bloq Mayús del usuario. La misma comprobación se
+repite inmediatamente antes de CADA `Press` durante el envío (no solo una vez al
+principio): si el estado cambia a mitad de cadena, se detiene el envío de caracteres
+siguientes sin reparar nada.
+
+### 3. Síntesis de Shift por carácter, nunca por toda la cadena
+
+Cada carácter es autocontenido: si necesita Shift, se pulsa Shift, se pulsa la tecla, se
+suelta la tecla, se suelta Shift, y `held` queda vacío otra vez antes de pasar al
+siguiente carácter — a diferencia de `act_key`, donde todo el combo se retiene a la vez
+porque esa es su semántica. Esto acota el daño de cualquier interrupción a, como mucho,
+un carácter a medio enviar.
+
+Un indicador acumulativo `any_press_sent` (no `held.is_empty()`, que `act_key` sí puede
+usar porque mantiene el combo entero retenido) recuerda si YA se envió algún evento
+físico en toda la operación, no solo en el carácter en curso — un carácter que se
+completó y liberó limpiamente sigue dejando `any_press_sent = true`, porque el texto
+quedó parcialmente escrito de verdad. Cualquier interrupción posterior reporta
+`physical_effect: any_press_sent`, nunca `false` solo porque `held` esté vacío en ese
+instante.
+
+### 4. Revalidación antes de cada `Press`
+
+Dentro de un mismo carácter, si hace falta Shift, se revalida cancelación + foco +
+entrada ajena + estado de teclado inmediatamente antes del `Press` de Shift, y de nuevo
+las CUATRO comprobaciones completas (no solo cancelación) inmediatamente antes del
+`Press` del carácter — mismo nivel de paranoia que `act_click` ya aplica ante su propio
+evento irreversible. La liberación defensiva nunca depende de que estas comprobaciones
+pasen.
+
+### 5. Límite de longitud y de duración
+
+`MAX_TYPE_LEN = 64` caracteres. `actuate()` ya impone un presupuesto fijo de
+`wire::IO_TIMEOUT - 150ms` (≈2.85 s) para todo el worker; no se introduce ningún
+temporizador nuevo ni se amplía ese presupuesto. Una prueba Xvfb de temporización
+(`the_longest_admitted_string_completes_well_within_the_actuation_deadline`) confirma
+que el caso más caro (64 caracteres, todos en mayúsculas) completa muy por debajo de ese
+margen. Cadena vacía o de tipo incorrecto rechazada a nivel de cable
+(`server.rs::parse_text`); longitud en caracteres, dead-keys, AltGr y estado de teclado
+son responsabilidad de `keysyms::resolve_text`, nunca del nivel de cable.
+
+### 6. Limitación honesta de caracteres soportados
+
+**No soportado en esta entrega, verificado y documentado explícitamente, nunca
+simulado:**
+
+- **Secuencias de tecla muerta.** Bajo el layout español real `es` (`setxkbmap -layout
+  es`), `ñ`/`Ñ` tienen tecla directa (no son dead-key), pero los acentos `á/é/í/ó/ú` SÍ
+  lo son (`dead_acute` + vocal) — confirmado leyendo
+  `/usr/share/X11/xkb/symbols/es` y con la regresión Xvfb
+  `spanish_es_layout_types_n_tilde_directly_and_rejects_a_dead_key_accent`. Un carácter
+  así se rechaza con `TEXT_UNSUPPORTED` para la cadena ENTERA, antes de escribir nada —
+  no se implementa composición de dead-keys (exigiría mantener estado entre dos
+  pulsaciones y confiar en que el IM del cliente las combine, fuera de alcance).
+- **AltGr / nivel 3.** Nunca se mira más allá del nivel 1 (Shift) del grupo base.
+- **Identificador de layout verificado, no asumido.** El catalán **no** es un layout
+  XKB de nivel superior — `ca` es Canadá. Catalán es una VARIANTE del layout español
+  (`setxkbmap -layout es -variant cat`, identificador efectivo `es(cat)`), confirmado
+  con `setxkbmap -query` / `localectl list-x11-keymap-variants es` y ejercitado
+  literalmente así en la regresión
+  `catalan_es_cat_variant_types_c_cedilla_and_inverted_punctuation_directly`. Bajo
+  `es(cat)`, `ç`/`Ç` y la puntuación invertida `¡`/`¿` resuelven directamente (heredados
+  de `es(basic)`); las vocales acentuadas heredan la misma limitación de dead-key que
+  "es" puro.
+- **Cambio de estado a mitad de escritura.** Un cambio de grupo/layout o un
+  bloqueo/enganche de modificador (Bloq Mayús) detectado entre dos caracteres detiene el
+  envío de los restantes, clasificando el resultado con el mismo `any_press_sent`
+  acumulativo del punto 3 — nunca se repara el estado ni se reintenta automáticamente.
+  Forzar un cambio de GRUPO real y reproducible bajo Xvfb no es viable (misma limitación
+  ya documentada para `active_group_is_base` en la ronda 3 de Drive 1.2a); se usa el
+  Bloq Mayús como proxy real y reproducible para "el estado cambió a mitad de cadena"
+  (`a_keyboard_state_change_mid_string_stops_further_characters`).
+- El subconjunto exacto soportado depende del layout real configurado en la sesión X11
+  de destino, no de un idioma asumido — comportamiento intencional, no una limitación
+  oculta.
+
+## Validación
+
+- **Unitario puro** (`keysyms::tests`): `keysym_for_char` cubre las fronteras exactas de
+  ambos rangos admitidos; `validate_text_length` (vacía, exactamente en el límite, uno
+  por encima); `lookup_in_snapshot` (nivel 0, nivel 1, ausente, no confundido con un
+  nivel posterior) sobre una instantánea sintética, sin conexión.
+- **Xvfb real** (`capture::x11::xvfb_tests::act_type_tests`), nuevo fixture
+  `tests/x11_type_fixture.py` (un `Gtk.Entry` real, observando su contenido
+  carácter a carácter vía la señal `changed`, no un contador booleano): cadena mixta
+  minúsculas/mayúsculas/dígitos/espacio con contenido final verificado; `ñ`/`Ñ` bajo
+  "es" real y rechazo de `á` (dead-key); `ç`/`Ç`/`¡`/`¿` bajo "es(cat)" real; foco no
+  verificable antes de enviar nada; pérdida de foco a mitad de cadena con revalidación
+  antes de CADA Press (incluida la tecla tras Shift); cancelación tras varios
+  caracteres ya completados con `physical_effect` acumulativo correcto y prefijo exacto
+  sin duplicados; entrada ajena físicamente retenida; fallo de liberación →
+  `ACTION_UNCERTAIN` confirmado con `QueryKeymap` real; parada de emergencia libera una
+  tecla retenida por `act_type` igual que una de `act_key`; Bloq Mayús bloqueado
+  rechazado antes de enviar nada; cambio de estado a mitad de cadena detiene los
+  caracteres restantes; la cadena más larga admitida (64 caracteres, todo Shift) completa
+  con margen dentro del presupuesto de `actuate()`.
+- **Dispatcher** (`server.rs`): `act_type_requires_an_active_actuation_ticket`,
+  `act_type_rejects_malformed_text_at_the_wire_level`, extensión de
+  `act_ops_refuse_physical_availability_by_default_even_with_every_other_condition_met`.
+- **Regresión completa**: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D
+  warnings`, `cargo test --locked` (121 pruebas no-Xvfb), Xvfb completo
+  (`--test-threads=1`, 121 pruebas), y las 24 pruebas reales de AIVOR CLI — cero
+  regresión sobre Drive 1.2a.
+
+## Segunda ronda de correcciones tras revisión del PR #6 (antes de mergear)
+
+Dos correcciones localizadas sobre el commit `83b0437`, sin ampliar el alcance de 1.2b.
+
+### 1. Detección de cambios de keymap durante `act_type`, no solo del estado XKB
+
+`resolve_text` capturaba el keymap una única vez (correcto), pero `type_press` solo
+revalidaba el estado XKB (grupo activo + modificadores bloqueados/enganchados) antes de
+cada `Press` — nunca si el propio KEYMAP había cambiado mediante
+`ChangeKeyboardMapping` entre dos caracteres, incluso con el grupo y el estado de
+bloqueo exactamente iguales. En ese caso, cada keycode ya resuelto podía dejar de
+significar lo que significaba cuando se resolvió, sin que ninguna comprobación existente
+lo detectara. `resolve_text` ahora devuelve también la instantánea (`KeymapSnapshot`)
+que usó, y `type_press` la compara contra una lectura fresca del keymap
+(`keysyms::keymap_matches_live`) inmediatamente antes de cada `Press`, exactamente con
+la misma disciplina que ya aplica a foco, entrada ajena y estado XKB. Un cambio
+detectado detiene el envío de caracteres restantes y se clasifica con el mismo
+`any_press_sent` acumulativo de la primera ronda — nuevo código de error
+`KEYMAP_CHANGED`. Nueva regresión Xvfb real que remapea un keycode NO relacionado con
+los caracteres en curso (`z`, mientras se escribe `"ab"`) a mitad de cadena, mediante el
+seam `arm_mid_type_gate` ya existente, y restaura el keymap original al terminar —
+demuestra que la comprobación compara el keymap completo, no solo lo que el carácter en
+curso necesitaba.
+
+### 2. Verificación directa y real de `Shift_L`
+
+La resolución de `shift_keycode` encontraba `Shift_L` en el keymap pero descartaba el
+booleano `needs_shift` que la propia búsqueda devuelve — si `Shift_L` solo estuviera
+disponible en el nivel 1 de su propia tecla (producirlo exigiría ya tener Shift
+pulsado, circular), se aceptaba igualmente. Además, una coincidencia de KEYSYM por sí
+sola nunca prueba que el servidor X trate esa tecla como el modificador Shift de
+verdad. Ahora se exige explícitamente: (a) `Shift_L` resuelve en el **nivel 0** de su
+fila, nunca el 1; y (b) el keycode resuelto está confirmado, vía `GetModifierMapping`,
+como perteneciente al grupo de modificador `Shift` del servidor — nueva función
+`keycode_is_shift_modifier`. Cualquiera de las dos condiciones que falle rechaza la
+cadena entera (`TEXT_UNSUPPORTED`) antes de enviar nada. Nuevas regresiones Xvfb:
+`keycode_is_shift_modifier` confirma la tecla Shift real y rechaza una tecla ordinaria;
+y un remapeo real que mueve `Shift_L` al nivel 1 de su propia tecla confirma que
+`resolve_text` lo rechaza en vez de arriesgarse, restaurando el mapeo original después.
+
+### Limitación documentada: Bloq Num
+
+`keyboard_state_is_supported` rechaza cualquier modificador bloqueado o enganchado sin
+distinguir cuál — esto incluye Bloq Num, que muchos teclados reales activan por defecto
+al arrancar y que no tiene ninguna relación con qué nivel produce una letra o símbolo.
+No existe una forma fiable, a nivel de protocolo, de distinguir "un bloqueo que importa
+para la resolución de texto" de "uno que no" sin introducir suposiciones específicas
+sobre nombres de modificadores concretos — exactamente el tipo de suposición que este
+módulo evita deliberadamente en el resto de su diseño (ver `keysym_for_char`). Se
+mantiene, por ahora, el comportamiento conservador: `act_type` se rehúsa con
+`KEYBOARD_STATE_UNSUPPORTED` mientras Bloq Num esté activo, sin modificar nunca el
+estado del usuario para evitarlo. Revisar en una futura entrega si conviene distinguir
+modificadores irrelevantes para la resolución de texto.
+
+### Validación de esta ronda
+
+- Presupuesto de 64 caracteres revalidado tras ambos cambios (comprobaciones
+  adicionales por `Press`): sigue completando muy por debajo del margen de `actuate()`.
+  Sin ampliar `wire::IO_TIMEOUT`.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- Regresión completa Rust + Xvfb (124 pruebas) + cliente real de AIVOR CLI (24 pruebas):
+  cero regresión sobre la primera versión de esta entrega.
+- Sin cambios de alcance, sin composición Unicode ni dead-keys, sin cambios en
+  `AIVOR_CLI/` ni Runtime 2.2 — ambas correcciones son estrictamente internas a
+  `keysyms.rs`/`capture/x11.rs`.
+
+## Tercera ronda de correcciones tras revisión del PR #6 (antes de mergear)
+
+Dos ajustes localizados sobre el commit `6bdc603`, sin ampliar el alcance de 1.2b.
+
+### 1. `GetModifierMapping` pasa a formar parte de la instantánea revalidada
+
+La detección de cambio de keymap (ronda 2) comparaba keysyms, y la verificación de
+`Shift_L` (también ronda 2) consultaba `GetModifierMapping` por separado, en el momento
+de resolver — pero esa segunda consulta nunca se repetía junto al resto de
+comprobaciones antes de cada `Press`. Un cambio de asignación de modificadores
+(`SetModifierMapping`) a mitad de escritura, que reasignara qué keycode es Shift sin
+tocar ni un solo keysym, habría pasado completamente inadvertido. `KeymapSnapshot` ahora
+incluye también `modifier_keycodes` (la lista cruda de `GetModifierMapping`), capturada
+en la MISMA lectura coherente que ya tomaba los keysyms; `keymap_matches_live` (ya usada
+por `type_press` antes de cada `Press`) compara ambos campos a la vez, así que un cambio
+de asignación de modificadores se detiene y se clasifica exactamente igual que un
+cambio de keysyms. `keycode_is_shift_modifier` pasó de ser una función con conexión
+propia a un método de `KeymapSnapshot` que opera sobre sus propios datos ya capturados —
+una sola lectura coherente para keysyms y modificadores, no dos. Presupuesto de 64
+caracteres revalidado sin cambios de comportamiento (la comprobación ya viajaba junto al
+resto en cada `Press`; ahora simplemente compara un campo más del mismo snapshot, sin
+ronda de red adicional). Sin ampliar `wire::IO_TIMEOUT`.
+
+### 2. Restauración segura ante pánico en las pruebas que remapean teclas
+
+Las regresiones de la ronda 2 que remapean `z` (detección de cambio de keymap) y
+`Shift_L` (verificación de modificador) restauraban el mapeo original con código manual
+al final de la prueba — si una aserción intermedia fallaba, el `panic!` saltaba
+directamente por encima de esa restauración, dejando el keymap real contaminado para
+cualquier otra prueba Xvfb que compartiera el mismo proceso después. Nuevo tipo
+`RestoreKeycodeRow` (duplicado localmente en `keysyms.rs` y `capture/x11.rs`, mismo
+patrón ya establecido para pequeños helpers de prueba como `set_focus`): captura la fila
+ORIGINAL completa de un keycode —su anchura (`keysyms_per_keycode`) y todos sus
+keysyms, nunca asumidos como 1— y la restaura en su `Drop`, que Rust ejecuta durante el
+unwind de un pánico exactamente igual que en un retorno normal. Ambas pruebas ahora usan
+este guard; ninguna otra prueba se tocó (la regresión de Drive 1.2a que también remapea
+`z`, de una ronda anterior ya revisada y mergeada, queda fuera de este ajuste).
+
+### Validación de esta ronda
+
+- Presupuesto de 64 caracteres revalidado: sigue completando muy por debajo del margen
+  de `actuate()`. Sin ampliar `wire::IO_TIMEOUT`.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: limpio.
+- Regresión completa Rust + Xvfb (124 pruebas) + cliente real de AIVOR CLI (24 pruebas):
+  cero regresión sobre la ronda anterior.
+- Sin cambios de alcance, sin composición Unicode ni dead-keys, sin cambios en
+  `AIVOR_CLI/` ni Runtime 2.2 — ambos ajustes son estrictamente internos a
+  `keysyms.rs`/`capture/x11.rs` (el segundo, solo en código de pruebas).
+
+## Archivos de esta entrega
+
+**Nuevo**: `tests/x11_type_fixture.py`.
+
+**Modificados**: `src/keysyms.rs` (`keysym_for_char`, `KeymapSnapshot` —ahora incluye
+`modifier_keycodes` y el método `keycode_is_shift_modifier`—, `read_keymap_snapshot`,
+`lookup_in_snapshot`, `keyboard_state_is_supported`, `keymap_matches_live`,
+`MAX_TYPE_LEN`, `resolve_text`, `RestoreKeycodeRow` en pruebas, tests),
+`src/capture/x11.rs` (`act_type`, `type_press`, seam
+`arm_mid_type_gate`/`test_type_checkpoint`, `Fixture::next_text`, `RestoreKeycodeRow`
+en pruebas, tests), `src/capture/mod.rs` (dispatch `Backend::act_type`), `src/server.rs`
+(`parse_text`, handler `act_type`, nuevos códigos de error `TEXT_UNSUPPORTED`/
+`KEYBOARD_STATE_UNSUPPORTED`/`KEYMAP_CHANGED`, tests), `docs/IPC-v1.md` (contrato
+normativo de `act_type`).
+
+**Sin tocar**: cualquier fichero de `AIVOR_CLI/`, cualquier fichero de Runtime 2.2,
+`src/emergency.rs` (ya cubre `held` de forma agnóstica al tipo), el mecanismo de
+autorización/ticket (`act_grant` ya existente), `act_key`/`act_click`/`act_move`
+(ningún cambio de comportamiento). Sin portapapeles, remapeo de teclado, dead-keys,
+AltGr, scroll ni actuación AT-SPI.

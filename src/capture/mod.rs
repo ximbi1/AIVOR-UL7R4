@@ -138,6 +138,22 @@ impl Backend {
         }
     }
 
+    // Drive 1.2b: types a short string of text, character by character, against the
+    // bound window. See `X11::act_type`'s own doc comment for the full security design
+    // (whole-string resolution against one coherent keymap/state reading, per-character
+    // self-containment, cumulative physical-effect tracking).
+    pub fn act_type(
+        &mut self,
+        text: &str,
+        owner: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), ActuationFailure> {
+        match self {
+            Self::Fixture => Err("ACTUATION_UNSUPPORTED".into()),
+            Self::X11(backend) => backend.act_type(text, owner, cancel),
+        }
+    }
+
     // Best-effort, but never silently declares the actuator clean: releases only what
     // `owner`'s own session caused to be retained, and only reports `true` once a release
     // is actually confirmed by the server. A no-op (returns `true`) for the fixture

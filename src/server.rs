@@ -557,6 +557,30 @@ fn failure(id: &Value, session_id: Option<&str>, code: &str) -> Value {
         // event is sent — malformed shape, duplicate/unknown/ambiguous keys, or a known
         // global desktop shortcut excluded from this build. Never retryable as-is.
         "COMBINATION_UNSUPPORTED" => ("This key combination is not supported.", false),
+        // Drive 1.2b: the requested text is rejected before any physical event is sent —
+        // empty, too long, or containing a character the active keymap cannot produce
+        // directly (outside the printable ASCII/Latin-1 range, or only reachable via a
+        // dead-key sequence, AltGr, or a non-base keyboard group). Never retryable as-is.
+        "TEXT_UNSUPPORTED" => ("This text is not supported.", false),
+        // Drive 1.2b: the live keyboard state cannot be trusted for text typing — a
+        // non-base keyboard group active, or Caps Lock/another modifier latched or
+        // locked, any of which would silently change what a bare keypress produces.
+        // Never modified or cleared by this service; the operator must change it
+        // themselves. Retryable once the state changes on its own.
+        "KEYBOARD_STATE_UNSUPPORTED" => (
+            "The live keyboard state (layout group or a locked/latched modifier) cannot \
+             be trusted for text typing.",
+            true,
+        ),
+        // Drive 1.2b: the live keymap no longer matches the one the whole string was
+        // resolved against — a `ChangeKeyboardMapping` landed mid-string even though the
+        // XKB group and lock state are unchanged. Never repaired or re-resolved
+        // automatically; retryable once the keymap settles.
+        "KEYMAP_CHANGED" => (
+            "The keyboard mapping changed while typing; the remaining characters were \
+             never sent.",
+            true,
+        ),
         "ACTION_UNCERTAIN" => (
             "The action was interrupted after it may have taken effect; its outcome is unknown.",
             false,
@@ -717,6 +741,12 @@ fn run_session(
             // act_move/act_click (see the comment above), same dedup/ticket machinery.
             Some("act_key") if object(params, &["frameId", "keys", "clientActionId"]) => {
                 let result = act_key(service, sid, socket, params);
+                reply(socket, &id, sid, result)?;
+            }
+            // Drive 1.2b: escritura de texto — same gates as act_move/act_click/act_key
+            // (see the comment above), same dedup/ticket machinery.
+            Some("act_type") if object(params, &["frameId", "text", "clientActionId"]) => {
+                let result = act_type(service, sid, socket, params);
                 reply(socket, &id, sid, result)?;
             }
             _ => reply(socket, &id, sid, Err("BAD_REQUEST"))?,
@@ -1251,6 +1281,19 @@ fn parse_keys(params: &Value) -> Result<Vec<String>, &'static str> {
         .collect()
 }
 
+// Drive 1.2b: wire-level shape only (a non-empty JSON string, within a generous byte
+// bound so a client can't force a huge allocation before the real character-count limit
+// even runs) — `BAD_REQUEST` for anything else. Whether every CHARACTER is within the
+// supported range, resolvable under the current keymap, and within `MAX_TYPE_LEN` is
+// `keysyms::resolve_text`'s job, reported as `TEXT_UNSUPPORTED`, never this.
+fn parse_text(params: &Value) -> Result<String, &'static str> {
+    params["text"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= crate::keysyms::MAX_TYPE_LEN * 4)
+        .map(str::to_owned)
+        .ok_or("BAD_REQUEST")
+}
+
 // The one piece of machinery act_move/act_click share: permission + dedup bookkeeping,
 // a worker thread that owns the backend lock for the duration of the action (serializing
 // physical events with capture and with each other, exactly like observe() already
@@ -1641,6 +1684,40 @@ fn act_key(
             anchor_frame_id: Some(fid),
         },
         move |backend, cancel| backend.act_key(&keys, &owner, cancel),
+    )
+}
+
+// Drive 1.2b: a short string of text, anchored to `frameId` exactly like
+// act_click/act_move/act_key — but, like act_key, the anchor's geometry is never used:
+// typing cares about input FOCUS (verified inside `X11::act_type`), not a point in
+// space. `frame_anchor`'s `(anchor_rect, frame_size)` are intentionally discarded here.
+fn act_type(
+    service: &Service,
+    sid: &str,
+    socket: &UnixStream,
+    params: &Value,
+) -> Result<Value, &'static str> {
+    let ticket = require_actuation_ready(service, sid)?;
+    let fid = frame_id(params)?;
+    let text = parse_text(params)?;
+    let client_action_id = client_action_id(params)?;
+    let hash = params_hash(&["type", fid, &text]);
+    if let Some(cached) = peek_cached_action(service, sid, client_action_id, hash)? {
+        return cached;
+    }
+    let _ = frame_anchor(service, sid, fid)?;
+    let owner = sid.to_owned();
+    actuate(
+        service,
+        sid,
+        socket,
+        ActionRequest {
+            ticket,
+            client_action_id,
+            hash,
+            anchor_frame_id: Some(fid),
+        },
+        move |backend, cancel| backend.act_type(&text, &owner, cancel),
     )
 }
 
@@ -2041,6 +2118,12 @@ mod tests {
             act_key(&service, &id, &stream, &key_params),
             Err("ACTUATION_UNSUPPORTED")
         );
+        let type_params =
+            json!({"frameId": opaque_frame_id(), "text": "hola", "clientActionId": "a4"});
+        assert_eq!(
+            act_type(&service, &id, &stream, &type_params),
+            Err("ACTUATION_UNSUPPORTED")
+        );
         assert_eq!(act_release_all(&service, &id), Err("ACTUATION_UNSUPPORTED"));
     }
 
@@ -2091,6 +2174,57 @@ mod tests {
         });
         assert_eq!(
             act_key(&service, &id, &stream, &not_strings),
+            Err("BAD_REQUEST")
+        );
+    }
+
+    #[test]
+    fn act_type_requires_an_active_actuation_ticket() {
+        let service = Service::new(Backend::Fixture, true);
+        *service.force_actuation_reachable.lock().unwrap() = true;
+        let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+        // Deliberately no act_grant at all.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let params = json!({"frameId": opaque_frame_id(), "text": "hola", "clientActionId": "a1"});
+        assert_eq!(
+            act_type(&service, &id, &stream, &params),
+            Err("ACTUATION_NOT_AUTHORIZED")
+        );
+    }
+
+    // Drive 1.2b: the wire-level shape check (`parse_text`) runs AFTER
+    // `require_actuation_ready`, exactly like `parse_keys` for act_key — reached here via
+    // a granted, reachable session so the malformed `text` itself is what's exercised.
+    // Whether individual CHARACTERS are supported is `keysyms::resolve_text`'s job
+    // (`TEXT_UNSUPPORTED`), never this.
+    #[test]
+    fn act_type_rejects_malformed_text_at_the_wire_level() {
+        let service = Service::new(Backend::Fixture, true);
+        *service.force_actuation_reachable.lock().unwrap() = true;
+        let id = service.state.lock().unwrap().open(Role::Observer).unwrap();
+        assert!(service.state.lock().unwrap().set_act_grant(&id, true));
+        let (stream, _peer) = UnixStream::pair().unwrap();
+
+        let empty = json!({"frameId": opaque_frame_id(), "text": "", "clientActionId": "a1"});
+        assert_eq!(act_type(&service, &id, &stream, &empty), Err("BAD_REQUEST"));
+
+        let not_a_string = json!({
+            "frameId": opaque_frame_id(),
+            "text": 5,
+            "clientActionId": "a2",
+        });
+        assert_eq!(
+            act_type(&service, &id, &stream, &not_a_string),
+            Err("BAD_REQUEST")
+        );
+
+        let way_too_long = json!({
+            "frameId": opaque_frame_id(),
+            "text": "a".repeat(crate::keysyms::MAX_TYPE_LEN * 4 + 1),
+            "clientActionId": "a3",
+        });
+        assert_eq!(
+            act_type(&service, &id, &stream, &way_too_long),
             Err("BAD_REQUEST")
         );
     }
