@@ -12,8 +12,8 @@ use x11rb::{
         randr::ConnectionExt as _,
         xproto::{
             AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeWindowAttributesAux,
-            ConnectionExt as _, EventMask, ImageFormat, ImageOrder, KeyButMask,
-            MOTION_NOTIFY_EVENT, MapState, VisualClass,
+            ConnectionExt as _, EventMask, ImageFormat, ImageOrder, KEY_PRESS_EVENT,
+            KEY_RELEASE_EVENT, KeyButMask, MOTION_NOTIFY_EVENT, MapState, VisualClass,
         },
         xtest::ConnectionExt as _,
     },
@@ -57,7 +57,15 @@ pub struct X11 {
     // that an unconfirmed state must never be treated as equivalent to "definitely
     // clear". `owner` is the session id that caused the hold, so release_all can refuse
     // to touch a button it didn't itself cause to be held by a DIFFERENT session.
-    held: Option<(Held, String)>,
+    //
+    // Drive 1.2a: generalized from a single `Option` to a small, bounded collection —
+    // a key combination can leave MULTIPLE physical inputs retained at once (e.g. a
+    // combo that fails mid-sequence, or simply a modifier held while its final key is
+    // about to be pressed), where a click only ever retains one button. Bounded by
+    // `MAX_HELD` (never more than `keysyms::MAX_COMBO_LEN`, since that's the most any
+    // single combo can press); `act_click`/`act_move`/`act_key` all still refuse to
+    // START while this is non-empty, exactly as the old `is_some()` check did.
+    held: Vec<HeldEntry>,
     // Test-only seam: when non-zero, counts down with every `send_event` call and
     // synthesizes a failure (without ever reaching the real X server) on the call where
     // it hits 1, then disarms itself. Lets tests deterministically fail a SPECIFIC event
@@ -76,6 +84,12 @@ pub struct X11 {
     #[cfg(test)]
     mid_click_gate:
         std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    // Drive 1.2a, test-only seam: same shape and purpose as `mid_click_gate`, but for
+    // `act_key` — paused right after its FIRST key press lands (see
+    // `test_key_checkpoint`'s own doc comment).
+    #[cfg(test)]
+    mid_key_gate:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,7 +104,32 @@ impl Held {
             Held::Confirmed(code) | Held::Uncertain(code) => code,
         }
     }
+
+    fn to_uncertain(self) -> Held {
+        Held::Uncertain(self.code())
+    }
 }
+
+// Drive 1.2a: which physical input class a `HeldEntry` represents — a button and a key
+// never share a code space, so this also disambiguates which XTest release event
+// (`BUTTON_RELEASE_EVENT` vs `KEY_RELEASE_EVENT`) a given entry needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeldKind {
+    Button,
+    Key,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HeldEntry {
+    kind: HeldKind,
+    held: Held,
+    owner: String,
+}
+
+// A combo can press at most `keysyms::MAX_COMBO_LEN` keys; one extra slot of headroom
+// costs nothing and avoids the bound being exactly as tight as the one thing that fills
+// it.
+const MAX_HELD: usize = crate::keysyms::MAX_COMBO_LEN + 1;
 
 impl X11 {
     pub fn open(display: &str, window: u32) -> io::Result<Self> {
@@ -136,11 +175,13 @@ impl X11 {
             destroyed: false,
             damage: None,
             painted: false,
-            held: None,
+            held: Vec::new(),
             #[cfg(test)]
             force_send_failure_at: std::cell::Cell::new(0),
             #[cfg(test)]
             mid_click_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            mid_key_gate: std::sync::Mutex::new(None),
         };
         let root = backend.geometry()?.root;
         if root != backend.conn.setup().roots[screen].root || !backend.current() {
@@ -582,6 +623,90 @@ impl X11 {
         Ok(mask & relevant != 0)
     }
 
+    // Drive 1.2a, review condition 1: the window that currently has X11 input focus
+    // must BE the bound window, or a descendant of it (a child widget, e.g. a GTK
+    // `Entry`) — reuses `is_window_or_descendant` (already proven correct for the
+    // click/move "effective receiver" check) in the opposite, but equally valid,
+    // direction: "is the window that genuinely has focus us, or part of us". The
+    // special focus values `None` (0) and `PointerRoot` (1), defined by the X11
+    // protocol itself (the same two sentinel window IDs `SendEvent`'s destination
+    // uses), can never be verified with confidence and are treated as a hard refusal,
+    // never as "probably fine". A query failure is refused identically — this function
+    // only ever answers "may we act", never "something went wrong, proceed anyway".
+    fn focus_is_within_bound_window(&self, root: u32) -> Result<bool, &'static str> {
+        let focus = self
+            .conn
+            .get_input_focus()
+            .map_err(|_| "FOCUS_UNVERIFIABLE")?
+            .reply()
+            .map_err(|_| "FOCUS_UNVERIFIABLE")?
+            .focus;
+        if focus == 0 || focus == 1 {
+            // None or PointerRoot.
+            return Ok(false);
+        }
+        Ok(self.is_window_or_descendant(focus, root))
+    }
+
+    // Drive 1.2a, review condition 2: like `foreign_input_held`, but for `act_key` —
+    // which, unlike click/move, legitimately holds entries in `self.held` WHILE still
+    // composing a combo (a modifier already pressed, about to press the final key).
+    // Those must never cause the combo to reject itself as "foreign". Deliberately does
+    // NOT call `foreign_input_held` itself: that function's modifier bits (Shift,
+    // Control, Mod1-5) reflect the exact same core keyboard state a modifier WE just
+    // pressed would also set, with no way to tell "ours" from "real" at that
+    // resolution — reusing it here would make a combo reject its own first modifier.
+    // Buttons are checked directly (a key combo can never itself be holding a button —
+    // `act_click`/`act_move` already require `held` to be empty to even start, so any
+    // button bit here is unambiguously foreign); every key, modifier or not, is checked
+    // via `query_keymap`'s full 256-keycode bitmap, excluding exactly the keycodes THIS
+    // combo itself currently holds. A query failure refuses outright — ambiguity is
+    // never treated as "clear".
+    fn foreign_input_held_excluding_self(&self, root: u32) -> Result<bool, &'static str> {
+        let button_mask = u16::from(
+            self.conn
+                .query_pointer(root)
+                .map_err(|_| "INTERNAL")?
+                .reply()
+                .map_err(|_| "INTERNAL")?
+                .mask,
+        );
+        let buttons = u16::from(KeyButMask::BUTTON1)
+            | u16::from(KeyButMask::BUTTON2)
+            | u16::from(KeyButMask::BUTTON3)
+            | u16::from(KeyButMask::BUTTON4)
+            | u16::from(KeyButMask::BUTTON5);
+        if button_mask & buttons != 0 {
+            return Ok(true);
+        }
+        let keymap = self
+            .conn
+            .query_keymap()
+            .map_err(|_| "INTERNAL")?
+            .reply()
+            .map_err(|_| "INTERNAL")?
+            .keys;
+        // X11 keycodes start at 8; bit `keycode` of the 256-bit map (32 bytes) is set
+        // while that key is physically down.
+        for keycode in 8u16..256 {
+            let byte = usize::from(keycode / 8);
+            let bit = keycode % 8;
+            if keymap[byte] & (1 << bit) == 0 {
+                continue;
+            }
+            let code = keycode as u8;
+            if self
+                .held
+                .iter()
+                .any(|entry| entry.kind == HeldKind::Key && entry.held.code() == code)
+            {
+                continue; // ours — already accounted for, not foreign.
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn send_event(
         &self,
         kind: u8,
@@ -623,7 +748,16 @@ impl X11 {
     // itself.
     #[cfg(test)]
     pub(crate) fn is_held_by(&self, owner: &str) -> bool {
-        matches!(&self.held, Some((_, held_owner)) if held_owner == owner)
+        self.held.iter().any(|entry| entry.owner == owner)
+    }
+
+    // Test-only introspection: whether a KEY (not a button) is currently retained and
+    // attributed to `owner`.
+    #[cfg(test)]
+    pub(crate) fn is_key_held_by(&self, owner: &str) -> bool {
+        self.held
+            .iter()
+            .any(|entry| entry.kind == HeldKind::Key && entry.owner == owner)
     }
 
     // Drive 1.1c, test-only seam: arms `act_click`'s one checkpoint (see `mid_click_gate`'s
@@ -655,6 +789,29 @@ impl X11 {
     #[cfg(not(test))]
     fn test_checkpoint(&self) {}
 
+    // Drive 1.2a, test-only seam: same shape as `arm_mid_click_gate`, for `act_key`'s
+    // own checkpoint (see `test_key_checkpoint`'s own doc comment).
+    #[cfg(test)]
+    pub(crate) fn arm_mid_key_gate(
+        &self,
+    ) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        *self.mid_key_gate.lock().unwrap() = Some((arrived_tx, proceed_rx));
+        (proceed_tx, arrived_rx)
+    }
+
+    #[cfg(test)]
+    fn test_key_checkpoint(&self) {
+        if let Some((arrived, proceed)) = self.mid_key_gate.lock().unwrap().take() {
+            let _ = arrived.send(());
+            let _ = proceed.recv();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn test_key_checkpoint(&self) {}
+
     fn button_code(button: Button) -> u8 {
         match button {
             Button::Left => 1,
@@ -677,7 +834,7 @@ impl X11 {
         target: ActuationTarget,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), ActuationFailure> {
-        if self.held.is_some() {
+        if !self.held.is_empty() {
             // Review fix: a move while a button is left retained (Confirmed or
             // Uncertain, resolved or not) must be refused outright — moving the pointer
             // while a button is physically down could drag whatever that button is
@@ -712,7 +869,7 @@ impl X11 {
         owner: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), ActuationFailure> {
-        if self.held.is_some() {
+        if !self.held.is_empty() {
             // Review fix: this is no longer merely defensive — a button left in
             // `Uncertain` state (press/release send or confirmation failed) MUST block
             // every new action until it's resolved, by this or another session. Nothing
@@ -789,14 +946,20 @@ impl X11 {
         // call itself returns an error (e.g. a confirmation round-trip timeout). Only a
         // successful round-trip upgrades this to `Confirmed`; any failure here must leave
         // it `Uncertain` rather than rolling it back to `None`.
-        self.held = Some((Held::Uncertain(code), owner.to_owned()));
+        self.held.push(HeldEntry {
+            kind: HeldKind::Button,
+            held: Held::Uncertain(code),
+            owner: owner.to_owned(),
+        });
         if let Err(err) = self.send_event(BUTTON_PRESS_EVENT, code, root, x, y) {
             return Err(ActuationFailure {
                 code: err,
                 physical_effect: true,
             });
         }
-        self.held = Some((Held::Confirmed(code), owner.to_owned()));
+        if let Some(entry) = self.held.last_mut() {
+            entry.held = Held::Confirmed(code);
+        }
 
         // Release is unconditional from this point on — never gated by cancel, geometry,
         // or receiver checks. A pressed-but-unreleased button is strictly worse than a
@@ -809,11 +972,13 @@ impl X11 {
         // left reporting `Confirmed` as if the release attempt had never happened.
         match self.send_event(BUTTON_RELEASE_EVENT, code, root, x, y) {
             Ok(()) => {
-                self.held = None;
+                self.held.pop();
                 Ok(())
             }
             Err(err) => {
-                self.held = Some((Held::Uncertain(code), owner.to_owned()));
+                if let Some(entry) = self.held.last_mut() {
+                    entry.held = Held::Uncertain(code);
+                }
                 Err(ActuationFailure {
                     code: err,
                     physical_effect: true,
@@ -822,34 +987,175 @@ impl X11 {
         }
     }
 
-    // Best-effort, but never silently declares the actuator clean: only clears `held`
-    // when a release is actually sent and its own confirmation round-trip succeeds.
-    // Review fix (session ownership): only releases state this `owner` session itself
-    // caused to be held — a session with no retained button, or one held by a DIFFERENT
-    // session, is a no-op success (never reveals or touches another session's state).
-    // Returns `false` only when it WAS this session's own retained button but release
-    // could not be confirmed — the caller maps that to a non-retryable uncertain result.
+    // Drive 1.2a: presses, then releases, a combination of named keys (e.g.
+    // `["ctrl","c"]`) against the bound window. Mirrors `act_click`'s own discipline —
+    // nothing physical happens until every pre-condition is verified, every event is
+    // individually confirmed, and release is unconditional once the first key has
+    // actually been pressed.
+    pub fn act_key(
+        &mut self,
+        keys: &[String],
+        owner: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), ActuationFailure> {
+        if !self.held.is_empty() {
+            return Err("BUSY".into());
+        }
+        if cancel() {
+            return Err("ACTION_CANCELLED".into());
+        }
+        if !self.current() {
+            return Err("TARGET_CHANGED".into());
+        }
+        let root = self.geometry().map_err(|_| "TARGET_CHANGED")?.root;
+
+        // Review condition 4: the WHOLE combination is resolved and validated — shape,
+        // duplicates, unknown/ambiguous names, and known global shortcuts — before any
+        // physical event may be sent for it.
+        let resolved = crate::keysyms::resolve_combo(&self.conn, keys)?;
+
+        if cancel() {
+            return Err("ACTION_CANCELLED".into());
+        }
+        // Review condition 1: focus is checked BEFORE the very first press too, not
+        // only before each subsequent one inside the loop below.
+        if !self.focus_is_within_bound_window(root)? {
+            return Err("FOCUS_UNVERIFIABLE".into());
+        }
+        if self.foreign_input_held_excluding_self(root)? {
+            return Err("HELD_INPUT".into());
+        }
+
+        // Review condition 1: `press_error` captures the FIRST interruption (cancel,
+        // focus loss, foreign input, a press send itself failing) without returning
+        // immediately — every path below `break`s out of the loop instead, so the
+        // unconditional release pass after it ALWAYS runs, even when the interruption
+        // is "the focus moved away". Losing focus (or any other mid-combo
+        // interruption) must never block releasing what was already genuinely
+        // pressed.
+        let mut press_error: Option<ActuationFailure> = None;
+        for &code in &resolved {
+            if cancel() {
+                press_error = Some(ActuationFailure {
+                    code: "ACTION_CANCELLED",
+                    physical_effect: !self.held.is_empty(),
+                });
+                break;
+            }
+            // Review condition 1: re-verified before EVERY press, not just the first —
+            // a focus change mid-combo must stop any FURTHER key from being pressed.
+            match self.focus_is_within_bound_window(root) {
+                Ok(true) => {}
+                Ok(false) => {
+                    press_error = Some(ActuationFailure {
+                        code: "FOCUS_UNVERIFIABLE",
+                        physical_effect: !self.held.is_empty(),
+                    });
+                    break;
+                }
+                Err(code) => {
+                    press_error = Some(ActuationFailure {
+                        code,
+                        physical_effect: !self.held.is_empty(),
+                    });
+                    break;
+                }
+            }
+            match self.foreign_input_held_excluding_self(root) {
+                Ok(false) => {}
+                Ok(true) => {
+                    press_error = Some(ActuationFailure {
+                        code: "HELD_INPUT",
+                        physical_effect: !self.held.is_empty(),
+                    });
+                    break;
+                }
+                Err(code) => {
+                    press_error = Some(ActuationFailure {
+                        code,
+                        physical_effect: !self.held.is_empty(),
+                    });
+                    break;
+                }
+            }
+            self.held.push(HeldEntry {
+                kind: HeldKind::Key,
+                held: Held::Uncertain(code),
+                owner: owner.to_owned(),
+            });
+            if self.held.len() > MAX_HELD {
+                // Unreachable in practice (`resolve_combo` already bounds `keys` to
+                // `MAX_COMBO_LEN`), kept as a hard backstop rather than trusting that
+                // invariant silently forever.
+                press_error = Some(ActuationFailure {
+                    code: "COMBINATION_UNSUPPORTED",
+                    physical_effect: true,
+                });
+                break;
+            }
+            if let Err(err) = self.send_event(KEY_PRESS_EVENT, code, root, 0, 0) {
+                press_error = Some(ActuationFailure {
+                    code: err,
+                    physical_effect: true,
+                });
+                break;
+            }
+            if let Some(entry) = self.held.last_mut() {
+                entry.held = Held::Confirmed(code);
+            }
+            // Drive 1.2a, test-only seam: a real integration test can pause here,
+            // deterministically, right after the FIRST key of a combo has genuinely
+            // landed — e.g. to change real X11 input focus away from the bound window
+            // and confirm the combo's NEXT press is refused (review condition 1) while
+            // what's already pressed still gets released defensively.
+            self.test_key_checkpoint();
+        }
+
+        if let Some(err) = press_error {
+            self.release_owned(|entry| entry.owner == owner);
+            return Err(err);
+        }
+
+        // Release is unconditional and in REVERSE order from here (review condition 3)
+        // — never gated by cancel or focus. A key left pressed is strictly worse than a
+        // combo whose focus moved after the press.
+        for _ in 0..resolved.len() {
+            let Some(entry) = self.held.last().cloned() else {
+                break;
+            };
+            match self.send_event(KEY_RELEASE_EVENT, entry.held.code(), root, 0, 0) {
+                Ok(()) => {
+                    self.held.pop();
+                }
+                Err(err) => {
+                    if let Some(last) = self.held.last_mut() {
+                        last.held = last.held.to_uncertain();
+                    }
+                    return Err(ActuationFailure {
+                        code: err,
+                        physical_effect: true,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Best-effort, but never silently declares the actuator clean: only clears a `held`
+    // entry when its release is actually sent and its own confirmation round-trip
+    // succeeds. Review fix (session ownership): only releases entries this `owner`
+    // session itself caused to be held — anything held by a DIFFERENT session (or
+    // nothing at all) is left untouched (never reveals or touches another session's
+    // state). Returns `false` if ANY of this owner's own entries could not be confirmed
+    // released — the caller maps that to a non-retryable uncertain result.
+    //
+    // Drive 1.2a: generalized from a single button to the whole `held` collection —
+    // released in REVERSE of the order they were acquired (review condition 3), covering
+    // keys exactly like buttons. A failure on one entry never stops the attempt on the
+    // others (best-effort covers as much as it genuinely can), but each entry's own
+    // confirmation is independent: nothing is ever declared clean without it.
     pub fn release_all(&mut self, owner: &str) -> bool {
-        let Some((held, held_owner)) = &self.held else {
-            return true;
-        };
-        if held_owner != owner {
-            return true;
-        }
-        let code = held.code();
-        // Uses the cached `root` (set once at connect() time) rather than a fresh
-        // geometry() query, since the whole point of this path is to still work when the
-        // window itself may already be half-gone.
-        match self.send_event(BUTTON_RELEASE_EVENT, code, self.root, 0, 0) {
-            Ok(()) => {
-                self.held = None;
-                true
-            }
-            Err(_) => {
-                self.held = Some((Held::Uncertain(code), owner.to_owned()));
-                false
-            }
-        }
+        self.release_owned(|entry| entry.owner == owner)
     }
 
     // Drive 1.1c: the global, ownership-agnostic twin of `release_all` — reserved
@@ -858,23 +1164,40 @@ impl X11 {
     // regardless of which session's id caused it, since an emergency stop does not know
     // or care which session is responsible — only that nothing stays physically pressed.
     // Same confirm-before-clearing contract as `release_all`: never declares the
-    // actuator clean without an actual confirmed release.
+    // actuator clean without an actual confirmed release. Drive 1.2a: now also covers
+    // retained keys, not just buttons.
     pub fn emergency_release(&mut self) -> bool {
-        let Some((held, owner)) = &self.held else {
-            return true;
-        };
-        let code = held.code();
-        let owner = owner.clone();
-        match self.send_event(BUTTON_RELEASE_EVENT, code, self.root, 0, 0) {
-            Ok(()) => {
-                self.held = None;
-                true
+        self.release_owned(|_| true)
+    }
+
+    // Shared by `release_all`/`emergency_release`: releases every entry matching
+    // `matches`, in reverse acquisition order, using the cached `root` (set once at
+    // connect() time) rather than a fresh geometry() query — the whole point of this
+    // path is to still work when the window itself may already be half-gone.
+    fn release_owned(&mut self, matches: impl Fn(&HeldEntry) -> bool) -> bool {
+        let mut all_ok = true;
+        let mut index = self.held.len();
+        while index > 0 {
+            index -= 1;
+            if !matches(&self.held[index]) {
+                continue;
             }
-            Err(_) => {
-                self.held = Some((Held::Uncertain(code), owner));
-                false
+            let entry = self.held[index].clone();
+            let event = match entry.kind {
+                HeldKind::Button => BUTTON_RELEASE_EVENT,
+                HeldKind::Key => KEY_RELEASE_EVENT,
+            };
+            match self.send_event(event, entry.held.code(), self.root, 0, 0) {
+                Ok(()) => {
+                    self.held.remove(index);
+                }
+                Err(_) => {
+                    self.held[index].held = entry.held.to_uncertain();
+                    all_ok = false;
+                }
             }
         }
+        all_ok
     }
 }
 
@@ -1124,7 +1447,11 @@ mod xvfb_tests {
 
         x11.send_event(BUTTON_PRESS_EVENT, 1, root, root_x, root_y)
             .unwrap();
-        x11.held = Some((Held::Confirmed(1), "owner-a".to_owned()));
+        x11.held.push(HeldEntry {
+            kind: HeldKind::Button,
+            held: Held::Confirmed(1),
+            owner: "owner-a".to_owned(),
+        });
         let pressed = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
         assert_ne!(
             u16::from(pressed) & u16::from(KeyButMask::BUTTON1),
@@ -1133,7 +1460,7 @@ mod xvfb_tests {
         );
 
         assert!(x11.release_all("owner-a"));
-        assert_eq!(x11.held, None);
+        assert!(x11.held.is_empty());
         let released = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
         assert_eq!(
             u16::from(released) & u16::from(KeyButMask::BUTTON1),
@@ -1158,7 +1485,11 @@ mod xvfb_tests {
 
         x11.send_event(BUTTON_PRESS_EVENT, 1, root, root_x, root_y)
             .unwrap();
-        x11.held = Some((Held::Confirmed(1), "owner-a".to_owned()));
+        x11.held.push(HeldEntry {
+            kind: HeldKind::Button,
+            held: Held::Confirmed(1),
+            owner: "owner-a".to_owned(),
+        });
 
         assert!(
             x11.release_all("owner-b"),
@@ -1166,12 +1497,16 @@ mod xvfb_tests {
         );
         assert_eq!(
             x11.held,
-            Some((Held::Confirmed(1), "owner-a".to_owned())),
+            vec![HeldEntry {
+                kind: HeldKind::Button,
+                held: Held::Confirmed(1),
+                owner: "owner-a".to_owned()
+            }],
             "owner-a's retained button must be untouched by owner-b's release_all"
         );
 
         assert!(x11.release_all("owner-a"));
-        assert_eq!(x11.held, None);
+        assert!(x11.held.is_empty());
     }
 
     #[test]
@@ -1201,7 +1536,11 @@ mod xvfb_tests {
         );
         assert_eq!(
             x11.held,
-            Some((Held::Uncertain(1), "owner-a".to_owned())),
+            vec![HeldEntry {
+                kind: HeldKind::Button,
+                held: Held::Uncertain(1),
+                owner: "owner-a".to_owned()
+            }],
             "a press whose own send/confirm failed must retain Uncertain, never roll back to None"
         );
 
@@ -1232,7 +1571,7 @@ mod xvfb_tests {
         // intercepted before reaching it), so this is a true no-op release, not a
         // physical button coming up.
         assert!(x11.release_all("owner-a"));
-        assert_eq!(x11.held, None);
+        assert!(x11.held.is_empty());
     }
 
     #[test]
@@ -1262,7 +1601,11 @@ mod xvfb_tests {
         );
         assert_eq!(
             x11.held,
-            Some((Held::Uncertain(1), "owner-a".to_owned())),
+            vec![HeldEntry {
+                kind: HeldKind::Button,
+                held: Held::Uncertain(1),
+                owner: "owner-a".to_owned()
+            }],
             "a release whose own send/confirm failed must downgrade to Uncertain — never stay reported as a confirmed-but-untouched press, and never silently clear to None"
         );
         let pressed = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
@@ -1275,7 +1618,7 @@ mod xvfb_tests {
         // A real release_all afterward (no synthetic failure armed anymore) must
         // actually clear the real, physically-pressed button.
         assert!(x11.release_all("owner-a"));
-        assert_eq!(x11.held, None);
+        assert!(x11.held.is_empty());
         let released = x11.conn.query_pointer(root).unwrap().reply().unwrap().mask;
         assert_eq!(u16::from(released) & u16::from(KeyButMask::BUTTON1), 0);
     }
@@ -1312,7 +1655,7 @@ mod xvfb_tests {
             }),
             "must refuse to move the pointer while a real button is already down"
         );
-        assert_eq!(x11.held, None, "nothing of ours was ever touched");
+        assert!(x11.held.is_empty(), "nothing of ours was ever touched");
 
         // Cleanup: release the raw, foreign-simulated press directly (not through
         // release_all, which only ever touches state WE caused to be held).
@@ -1321,5 +1664,274 @@ mod xvfb_tests {
             .unwrap()
             .check()
             .unwrap();
+    }
+
+    // Drive 1.2a: real Xvfb/GTK regressions for the keyboard-combo actuation backend —
+    // same conventions as the click/move tests above (in-process, never through IPC).
+    mod act_key_tests {
+        use super::*;
+        use std::thread;
+        use x11rb::protocol::xproto::InputFocus;
+
+        fn set_focus(conn: &RustConnection, window: u32) {
+            conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        fn ctrl_k() -> Vec<String> {
+            vec!["ctrl".to_string(), "k".to_string()]
+        }
+
+        #[test]
+        fn a_real_key_combo_succeeds_and_the_application_observes_it() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            x11.act_key(&ctrl_k(), "owner-a", &|| false)
+                .expect("a real ctrl+k combo against a focused window must succeed");
+
+            let combo = fixture.next_line();
+            assert_eq!(
+                combo["combo"], 1,
+                "the GTK entry's own key handler must have actually fired — not merely that XTest accepted the request"
+            );
+            assert!(x11.held.is_empty());
+        }
+
+        // Review condition 2: a combo pressing TWO modifiers plus a final key must
+        // never reject itself as "foreign input" just because it is, at that moment,
+        // physically holding its own earlier modifiers down.
+        #[test]
+        fn a_combo_with_two_modifiers_does_not_reject_its_own_held_modifiers() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            // Not on the global-shortcut denylist, and not the fixture's own "ctrl+k"
+            // trigger — this combo is only meaningful here to prove it is ACCEPTED end
+            // to end despite holding two modifiers of its own simultaneously.
+            let combo = vec!["ctrl".to_string(), "alt".to_string(), "k".to_string()];
+            x11.act_key(&combo, "owner-a", &|| false).expect(
+                "a combo must never reject its own already-held modifiers as foreign input",
+            );
+            assert!(x11.held.is_empty());
+        }
+
+        #[test]
+        fn an_unverifiable_focus_refuses_the_combo_before_sending_anything() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            let mut decoy = Fixture::spawn("x11_fixture.py", &["200", "150", "decoy"]);
+            let decoy_window = decoy.window();
+            // Real X11 input focus is on the DECOY window, never the bound one.
+            set_focus(&x11.conn, decoy_window);
+
+            let result = x11.act_key(&ctrl_k(), "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "FOCUS_UNVERIFIABLE",
+                    physical_effect: false,
+                })
+            );
+            assert!(
+                x11.held.is_empty(),
+                "nothing must ever be sent without verified focus"
+            );
+        }
+
+        // Review condition 1: focus is re-verified before EVERY press, not only the
+        // first — losing it mid-combo must stop any further key from being pressed,
+        // but must NEVER block releasing what was already genuinely pressed.
+        #[test]
+        fn losing_focus_mid_combo_refuses_the_next_press_but_still_releases_what_was_pressed() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+            let mut decoy = Fixture::spawn("x11_fixture.py", &["200", "150", "decoy"]);
+            let decoy_window = decoy.window();
+
+            let (proceed, arrived) = x11.arm_mid_key_gate();
+            let handle = thread::spawn(move || {
+                let result = x11.act_key(&ctrl_k(), "owner-a", &|| false);
+                (result, x11)
+            });
+
+            arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first key (ctrl) must land before this timeout");
+
+            // An INDEPENDENT connection — the other thread owns `x11`'s own connection
+            // right now — shifts real X11 focus away from the bound window.
+            let (focus_conn, _screen) = RustConnection::connect(Some(&display)).unwrap();
+            set_focus(&focus_conn, decoy_window);
+
+            proceed.send(()).unwrap();
+            let (result, x11) = handle.join().unwrap();
+
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "FOCUS_UNVERIFIABLE",
+                    physical_effect: true,
+                }),
+                "the second key (k) must never be pressed once focus moved away"
+            );
+            assert!(
+                x11.held.is_empty(),
+                "the modifier already pressed before the focus change must still be released defensively"
+            );
+
+            // The fixture's own combo handler must never have fired — 'k' was never
+            // pressed.
+            drop(fixture);
+        }
+
+        // Review condition 2: a REAL foreign key already physically held must block the
+        // combo before anything of ours is sent — and must not be confused with a key
+        // this combo itself is about to press.
+        #[test]
+        fn a_physically_held_foreign_key_blocks_the_combo_before_sending_anything() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            // A real foreign key (`a`, no relation to our combo) held down directly via
+            // XTest on a SEPARATE connection — indistinguishable from genuine physical
+            // input at the protocol level, exactly like the button-based foreign-input
+            // tests above.
+            let a_code = crate::keysyms::keycode_for_keysym(&x11.conn, u32::from(b'a'))
+                .expect("the real keymap must be able to produce 'a'");
+            x11.conn
+                .xtest_fake_input(KEY_PRESS_EVENT, a_code, 0, x11.root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+
+            let result = x11.act_key(&ctrl_k(), "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "HELD_INPUT",
+                    physical_effect: false,
+                })
+            );
+            assert!(x11.held.is_empty(), "nothing of ours was ever touched");
+
+            x11.conn
+                .xtest_fake_input(KEY_RELEASE_EVENT, a_code, 0, x11.root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        // Review condition 3: a release failure must leave ONLY the affected key(s)
+        // Uncertain, block new actions until resolved, and `release_all` must still be
+        // able to resolve it for real afterward — covering keys exactly like the
+        // existing button tests above.
+        #[test]
+        fn a_release_failure_leaves_keys_uncertain_and_blocks_new_actions_until_release_all_resolves_it()
+         {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            // Event order for a 2-key combo: Press ctrl (1), Press k (2), Release k (3,
+            // reverse order), Release ctrl (4). Fail the release of k specifically.
+            x11.force_send_failure_in(3);
+            let result = x11.act_key(&ctrl_k(), "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "INTERNAL",
+                    physical_effect: true,
+                })
+            );
+            assert_eq!(
+                x11.held.len(),
+                2,
+                "both keys must still be accounted for — one Uncertain, one never attempted"
+            );
+            assert!(x11.is_key_held_by("owner-a"));
+
+            // A pending retention (even just one of two) must block every new action.
+            assert_eq!(
+                x11.act_key(&ctrl_k(), "owner-a", &|| false),
+                Err(ActuationFailure {
+                    code: "BUSY",
+                    physical_effect: false,
+                })
+            );
+
+            // A real release_all (no synthetic failure armed anymore) must resolve both.
+            assert!(x11.release_all("owner-a"));
+            assert!(x11.held.is_empty());
+        }
+
+        // Review condition 3: the global, ownership-agnostic emergency release must
+        // cover retained KEYS exactly like it already covers buttons.
+        #[test]
+        fn emergency_release_also_releases_a_retained_key_regardless_of_owner() {
+            let Some(display) = xvfb_ready() else {
+                eprintln!("skipping: requires AIVOR_TEST_XVFB=1");
+                return;
+            };
+            let mut fixture = Fixture::spawn("x11_key_fixture.py", &["300", "100"]);
+            let window = fixture.window();
+            let mut x11 = X11::open(&display, window).expect("must bind the real Xvfb window");
+            set_focus(&x11.conn, window);
+
+            // Event order: Press ctrl (1), Press k (2), Release k (3, failed), Release
+            // ctrl (never reached — the function returns on the first release failure).
+            x11.force_send_failure_in(3);
+            let result = x11.act_key(&ctrl_k(), "owner-a", &|| false);
+            assert_eq!(
+                result,
+                Err(ActuationFailure {
+                    code: "INTERNAL",
+                    physical_effect: true,
+                })
+            );
+            assert!(x11.is_key_held_by("owner-a"));
+
+            assert!(
+                x11.emergency_release(),
+                "emergency_release must cover retained keys, not just buttons"
+            );
+            assert!(x11.held.is_empty());
+        }
     }
 }

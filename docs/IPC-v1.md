@@ -64,6 +64,7 @@ El backend XTest de clic y movimiento (`src/capture/x11.rs`, probado directament
 {"version":1,"id":"a1","op":"act_move","params":{"frameId":"…","x":120,"y":40,"clientActionId":"move-1"}}
 {"version":1,"id":"a2","op":"act_click","params":{"frameId":"…","x":120,"y":40,"button":"left","clientActionId":"click-1"}}
 {"version":1,"id":"a3","op":"act_release_all","params":{}}
+{"version":1,"id":"a4","op":"act_key","params":{"frameId":"…","keys":["ctrl","c"],"clientActionId":"combo-1"}}
 ```
 
 - `x`/`y` se expresan en el **mismo espacio de píxeles que el JPEG de `frameId`** (igual que `inspect`), nunca en coordenadas de pantalla. El servicio transforma esas coordenadas a través de la geometría de la ventana capturada en ese `frameId` exacto, y revalida esa geometría (tolerancia cero) justo antes de actuar.
@@ -73,7 +74,15 @@ El backend XTest de clic y movimiento (`src/capture/x11.rs`, probado directament
 - `act_move` se rechaza con `BUSY` mientras exista cualquier retención propia pendiente de resolver (confirmada o incierta) — mover el puntero con un botón físicamente abajo podría arrastrar lo que ese botón tenga agarrado. Tanto `act_move` como `act_click` revalidan `HELD_INPUT` (botones/modificadores reales) inmediatamente antes de cada evento que podría interferir con entrada del usuario real, no solo una vez al principio.
 - Una sesión que se desconecta mientras conserva un botón retenido no necesita (ni puede) llamar `act_release_all` ella misma — el servicio intenta liberar esos recursos de forma best-effort y acotada en el momento de la desconexión; si no puede completarlo a tiempo, el botón permanece retenido bajo el id de esa sesión hasta que sí pueda, nunca se declara "limpio" sin confirmación.
 - Repetir un `clientActionId` cuyo resultado ya es conocido (éxito, rechazo o incierto) se resuelve siempre desde la tabla de deduplicación, incluso si la referencia visual (`frameId`) original ya expiró o fue liberada — solo una acción genuinamente nueva necesita un `frameId` todavía vigente.
-- Respuesta de éxito: `{}` para las tres. Nunca se reenvía un resultado "éxito" si la operación no se ejecutó realmente.
+- Respuesta de éxito: `{}` para las cuatro. Nunca se reenvía un resultado "éxito" si la operación no se ejecutó realmente.
+
+**`act_key` (Drive 1.2a)** — pulsa y suelta una combinación de teclas nombradas contra la ventana vinculada. Ver `DRIVE-1-2.md` para el diseño de seguridad completo; resumen normativo aquí:
+
+- `keys`: lista ordenada de 1 a 4 nombres de tecla (de 0 a 3 modificadores — `ctrl`, `alt`, `shift`, `super` — seguidos de exactamente una tecla final no modificadora), de una tabla cerrada (letras, dígitos, F1–F12, flechas, `tab`/`escape`/`return`/`enter`/`space`/`backspace`/`delete`/`insert`/`home`/`end`/`pageup`/`pagedown`). Nunca texto arbitrario ni teclas que exigirían síntesis implícita de Shift — eso es Drive 1.2b.
+- `frameId` ancla la operación a una captura vigente de la ventana vinculada (igual liveness-check que `act_move`/`act_click`), pero su geometría nunca se usa — `act_key` verifica el **foco de entrada real**, no un punto.
+- Antes de CUALQUIER evento físico: la combinación completa se resuelve y valida (nombres conocidos, forma correcta, sin duplicados, no es un atajo global conocido) y se verifica el foco. El foco se revalida de nuevo antes de CADA pulsación individual, no solo la primera — perderlo a mitad de combinación impide la siguiente tecla, pero nunca impide liberar lo que ya estaba físicamente pulsado.
+- La liberación es incondicional y en **orden inverso** al de pulsación una vez que la primera tecla aterrizó — igual disciplina que `act_click`.
+- `clientActionId` sigue las mismas reglas de deduplicación que `act_move`/`act_click`.
 
 **Nuevos códigos de error** (acumulados sobre los de Drive 1.1a):
 
@@ -91,6 +100,8 @@ El backend XTest de clic y movimiento (`src/capture/x11.rs`, probado directament
 | `EMERGENCY_STOPPED` (Drive 1.1c) | Actuación detenida por una parada de emergencia activa. Reintentable — puede recuperarse tras un `clear_emergency_stop` explícito. |
 | `RECOVERY_PENDING` (Drive 1.1c) | `clear_emergency_stop` rehusado: todavía hay una acción admitida sin resolver, o un dispositivo retenido sin confirmar su liberación. Reintentable. |
 | `EMERGENCY_MONITOR_UNAVAILABLE` (Drive 1.1c) | El monitor de emergencia de este proceso no está operativo. No reintentable — requiere reiniciar el servicio. |
+| `FOCUS_UNVERIFIABLE` (Drive 1.2a) | El foco de entrada no pudo verificarse con confianza como la ventana autorizada (o un descendiente). Nunca se envía la tecla "por si acaso". |
+| `COMBINATION_UNSUPPORTED` (Drive 1.2a) | La combinación de teclas solicitada se rechaza antes de enviar ningún evento físico — forma inválida, nombre desconocido/ambiguo, o un atajo global de escritorio conocido y excluido. No reintentable tal cual. |
 
 Ningún cliente debe reintentar `ACTION_UNCERTAIN` esperando resolverlo — el estado queda así de forma permanente para esa sesión; solo una observación nueva y una decisión explícita (fuera de este protocolo) pueden continuar con seguridad.
 

@@ -1,0 +1,308 @@
+// Drive 1.2a: keysym/keycode helpers shared between the emergency monitor
+// (`emergency.rs`, which only ever looks up Escape) and the keyboard-combo actuation
+// backend (`capture/x11.rs`, which looks up a small closed set of named keys). Design
+// informed by the public X11 keyboard-mapping protocol (the same technique any X11
+// client uses to turn a keysym into the keycode that currently produces it — keymaps
+// are per-session and can change at runtime via layout switches or remapping) — not
+// ported from Freefall or any other third-party source line-for-line.
+use std::collections::HashSet;
+
+use x11rb::{connection::Connection, protocol::xproto::ConnectionExt as _};
+
+// Standard X11 keysym values (X11/keysymdef.h) for the closed set of keys Drive 1.2a
+// admits. Deliberately excludes anything that would require implicit Shift synthesis to
+// type (uppercase letters, shifted symbols) — out of scope until text typing (1.2b).
+const KEYSYM_CONTROL_L: u32 = 0xffe3;
+const KEYSYM_ALT_L: u32 = 0xffe9;
+const KEYSYM_SHIFT_L: u32 = 0xffe1;
+const KEYSYM_SUPER_L: u32 = 0xffeb;
+const KEYSYM_TAB: u32 = 0xff09;
+const KEYSYM_ESCAPE: u32 = 0xff1b;
+const KEYSYM_RETURN: u32 = 0xff0d;
+const KEYSYM_SPACE: u32 = 0x0020;
+const KEYSYM_BACKSPACE: u32 = 0xff08;
+const KEYSYM_DELETE: u32 = 0xffff;
+const KEYSYM_INSERT: u32 = 0xff63;
+const KEYSYM_HOME: u32 = 0xff50;
+const KEYSYM_END: u32 = 0xff57;
+const KEYSYM_PAGE_UP: u32 = 0xff55;
+const KEYSYM_PAGE_DOWN: u32 = 0xff56;
+const KEYSYM_LEFT: u32 = 0xff51;
+const KEYSYM_UP: u32 = 0xff52;
+const KEYSYM_RIGHT: u32 = 0xff53;
+const KEYSYM_DOWN: u32 = 0xff54;
+const KEYSYM_F1: u32 = 0xffbe;
+
+/// Case-insensitive name → keysym, the ONLY names `act_key` ever accepts. Modifier
+/// names are listed first and checked separately by `is_modifier_name` — everything
+/// else here is a valid "final key" for a combination.
+pub const MODIFIER_NAMES: &[&str] = &["ctrl", "alt", "shift", "super"];
+
+pub fn is_modifier_name(name: &str) -> bool {
+    MODIFIER_NAMES.contains(&name)
+}
+
+pub fn keysym_for_name(name: &str) -> Option<u32> {
+    match name {
+        "ctrl" => Some(KEYSYM_CONTROL_L),
+        "alt" => Some(KEYSYM_ALT_L),
+        "shift" => Some(KEYSYM_SHIFT_L),
+        "super" => Some(KEYSYM_SUPER_L),
+        "tab" => Some(KEYSYM_TAB),
+        "escape" => Some(KEYSYM_ESCAPE),
+        "return" | "enter" => Some(KEYSYM_RETURN),
+        "space" => Some(KEYSYM_SPACE),
+        "backspace" => Some(KEYSYM_BACKSPACE),
+        "delete" => Some(KEYSYM_DELETE),
+        "insert" => Some(KEYSYM_INSERT),
+        "home" => Some(KEYSYM_HOME),
+        "end" => Some(KEYSYM_END),
+        "pageup" => Some(KEYSYM_PAGE_UP),
+        "pagedown" => Some(KEYSYM_PAGE_DOWN),
+        "left" => Some(KEYSYM_LEFT),
+        "up" => Some(KEYSYM_UP),
+        "right" => Some(KEYSYM_RIGHT),
+        "down" => Some(KEYSYM_DOWN),
+        // X11 keysyms for lowercase latin letters and digits match their ASCII code.
+        _ if name.len() == 1 && name.as_bytes()[0].is_ascii_lowercase() => {
+            Some(u32::from(name.as_bytes()[0]))
+        }
+        _ if name.len() == 1 && name.as_bytes()[0].is_ascii_digit() => {
+            Some(u32::from(name.as_bytes()[0]))
+        }
+        _ if name.len() >= 2 && name.len() <= 3 && name.starts_with('f') => {
+            let n: u32 = name[1..].parse().ok()?;
+            if (1..=12).contains(&n) {
+                Some(KEYSYM_F1 + (n - 1))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Known XFCE/common-WM global shortcuts, deliberately excluded from Drive 1.2a's
+/// admitted combinations (review condition 5) — verifying input focus never proves
+/// X11/the window manager will deliver a global shortcut exclusively to the authorized
+/// window, so these are refused outright rather than silently possibly acting outside
+/// it. Non-exhaustive by design; documented honestly in `docs/DRIVE-1-2.md`. Each entry
+/// is (modifier names, final key name), both already lowercased.
+const KNOWN_GLOBAL_SHORTCUTS: &[(&[&str], &str)] = &[
+    (&["alt"], "tab"),
+    (&["alt"], "f4"),
+    (&["ctrl", "alt"], "t"),
+    (&["ctrl", "alt"], "delete"),
+    (&["ctrl", "alt"], "escape"),
+    (&["ctrl", "alt"], "l"),
+    (&["super"], "l"),
+];
+
+fn is_known_global_shortcut(modifiers: &HashSet<String>, final_key: &str) -> bool {
+    KNOWN_GLOBAL_SHORTCUTS.iter().any(|(mods, key)| {
+        *key == final_key
+            && mods.len() == modifiers.len()
+            && mods.iter().all(|m| modifiers.contains(*m))
+    })
+}
+
+pub const MAX_COMBO_LEN: usize = 4;
+
+/// The shape/name-level half of `resolve_combo`'s validation — everything that needs
+/// NO connection to check: length, duplicate names, "modifiers then exactly one
+/// non-modifier final key", and the known-global-shortcut denylist. Extracted
+/// separately so it's directly unit-testable without an X server (review condition 4's
+/// "rechazar... antes de emitir el primer evento físico" is proven here independent of
+/// keymap availability); `resolve_combo` calls this first, then does the
+/// connection-dependent keycode resolution.
+fn validate_combo_shape(keys: &[String]) -> Result<Vec<String>, &'static str> {
+    if keys.is_empty() || keys.len() > MAX_COMBO_LEN {
+        return Err("COMBINATION_UNSUPPORTED");
+    }
+    let mut seen_names = HashSet::new();
+    let mut lowered = Vec::with_capacity(keys.len());
+    for key in keys {
+        let name = key.to_ascii_lowercase();
+        if !seen_names.insert(name.clone()) {
+            return Err("COMBINATION_UNSUPPORTED");
+        }
+        lowered.push(name);
+    }
+    let (modifiers, final_key) = lowered.split_at(lowered.len() - 1);
+    let final_name = &final_key[0];
+    if is_modifier_name(final_name) {
+        // The combination's shape requires a non-modifier final key — modifiers alone
+        // (or a modifier last) are malformed, not a valid combo.
+        return Err("COMBINATION_UNSUPPORTED");
+    }
+    if modifiers.iter().any(|m| !is_modifier_name(m)) {
+        // Every element before the final key must itself be a modifier.
+        return Err("COMBINATION_UNSUPPORTED");
+    }
+    let modifier_set: HashSet<String> = modifiers.iter().cloned().collect();
+    if is_known_global_shortcut(&modifier_set, final_name) {
+        return Err("COMBINATION_UNSUPPORTED");
+    }
+    Ok(lowered)
+}
+
+/// Resolves and validates an ENTIRE key combination before any physical event may be
+/// sent for it (review condition 4) — malformed shape, duplicate names, duplicate
+/// resolved keycodes, unknown names, keys the current keymap cannot produce, and known
+/// global shortcuts are all rejected here, up front, as `COMBINATION_UNSUPPORTED`.
+/// Resolution reads the CURRENT keymap fresh (via `keycode_for_keysym`), never cached —
+/// the same reasoning `emergency.rs`'s own keycode lookup documents. Returns the
+/// resolved keycodes in the SAME order as `keys`.
+pub fn resolve_combo<C: Connection>(conn: &C, keys: &[String]) -> Result<Vec<u8>, &'static str> {
+    let lowered = validate_combo_shape(keys)?;
+    let mut resolved = Vec::with_capacity(lowered.len());
+    let mut seen_codes = HashSet::new();
+    for name in &lowered {
+        let keysym = keysym_for_name(name).ok_or("COMBINATION_UNSUPPORTED")?;
+        let code = keycode_for_keysym(conn, keysym).ok_or("COMBINATION_UNSUPPORTED")?;
+        if !seen_codes.insert(code) {
+            // Two different accepted names resolved to the SAME physical key under the
+            // current keymap — treat as ambiguous rather than silently deduping.
+            return Err("COMBINATION_UNSUPPORTED");
+        }
+        resolved.push(code);
+    }
+    Ok(resolved)
+}
+
+/// Finds the keycode that CURRENTLY produces `keysym` under the live keymap. Shared by
+/// `emergency.rs::discover_escape_keycode` (unchanged behavior — this is purely an
+/// extraction, the scan logic itself is identical) and `resolve_combo` above.
+pub fn keycode_for_keysym<C: Connection>(conn: &C, keysym: u32) -> Option<u8> {
+    let setup = conn.setup();
+    let min = setup.min_keycode;
+    let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+    let reply = conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
+    let per = usize::from(reply.keysyms_per_keycode);
+    if per == 0 {
+        return None;
+    }
+    reply
+        .keysyms
+        .chunks(per)
+        .position(|row| row.contains(&keysym))
+        .map(|offset| min + offset as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_names_are_recognized_and_only_those() {
+        for name in MODIFIER_NAMES {
+            assert!(is_modifier_name(name));
+        }
+        assert!(!is_modifier_name("c"));
+        assert!(!is_modifier_name("tab"));
+    }
+
+    #[test]
+    fn letters_and_digits_map_to_their_ascii_keysym() {
+        assert_eq!(keysym_for_name("c"), Some(u32::from(b'c')));
+        assert_eq!(keysym_for_name("5"), Some(u32::from(b'5')));
+        assert_eq!(
+            keysym_for_name("C"),
+            None,
+            "only lowercase names are accepted"
+        );
+    }
+
+    #[test]
+    fn function_keys_resolve_within_range_and_reject_out_of_range() {
+        assert_eq!(keysym_for_name("f1"), Some(KEYSYM_F1));
+        assert_eq!(keysym_for_name("f12"), Some(KEYSYM_F1 + 11));
+        assert_eq!(keysym_for_name("f13"), None);
+        assert_eq!(keysym_for_name("f0"), None);
+    }
+
+    #[test]
+    fn unknown_names_resolve_to_none() {
+        assert_eq!(keysym_for_name("printscreen"), None);
+        assert_eq!(keysym_for_name("!"), None);
+        assert_eq!(keysym_for_name(""), None);
+    }
+
+    #[test]
+    fn known_global_shortcuts_are_recognized_regardless_of_modifier_order() {
+        let mods: HashSet<String> = ["alt".to_string(), "ctrl".to_string()]
+            .into_iter()
+            .collect();
+        assert!(is_known_global_shortcut(&mods, "t"));
+        let mods2: HashSet<String> = ["ctrl".to_string(), "alt".to_string()]
+            .into_iter()
+            .collect();
+        assert!(is_known_global_shortcut(&mods2, "t"));
+        let mods3: HashSet<String> = ["ctrl".to_string()].into_iter().collect();
+        assert!(!is_known_global_shortcut(&mods3, "t"));
+    }
+
+    fn names(strs: &[&str]) -> Vec<String> {
+        strs.iter().map(|s| s.to_string()).collect()
+    }
+
+    // Review condition 4: every one of these must be rejected on SHAPE/name grounds
+    // alone, with no connection to an X server ever needed — proving the rejection
+    // happens before any physical event could possibly be sent.
+    #[test]
+    fn malformed_and_duplicate_combinations_are_rejected_without_any_connection() {
+        assert_eq!(
+            validate_combo_shape(&names(&[])),
+            Err("COMBINATION_UNSUPPORTED")
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["ctrl", "alt", "shift", "super", "c"])),
+            Err("COMBINATION_UNSUPPORTED"),
+            "more than MAX_COMBO_LEN keys must be rejected"
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["ctrl", "alt"])),
+            Err("COMBINATION_UNSUPPORTED"),
+            "modifiers alone, with no non-modifier final key, are malformed"
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["c", "ctrl"])),
+            Err("COMBINATION_UNSUPPORTED"),
+            "a modifier appearing AFTER the final key is malformed"
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["ctrl", "ctrl", "c"])),
+            Err("COMBINATION_UNSUPPORTED"),
+            "a duplicated name must be rejected"
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["CTRL", "C"])),
+            Ok(names(&["ctrl", "c"])),
+            "names are matched case-insensitively"
+        );
+    }
+
+    // Review condition 5: a non-exhaustive but real denylist of known XFCE/common-WM
+    // global shortcuts must be rejected regardless of modifier order in the request.
+    #[test]
+    fn known_global_shortcuts_are_rejected_as_unsupported_combinations() {
+        assert_eq!(
+            validate_combo_shape(&names(&["alt", "tab"])),
+            Err("COMBINATION_UNSUPPORTED")
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["alt", "f4"])),
+            Err("COMBINATION_UNSUPPORTED")
+        );
+        assert_eq!(
+            validate_combo_shape(&names(&["alt", "ctrl", "t"])),
+            Err("COMBINATION_UNSUPPORTED"),
+            "order of modifiers must not matter"
+        );
+        // A combo that is NOT on the denylist must still pass shape validation.
+        assert_eq!(
+            validate_combo_shape(&names(&["ctrl", "k"])),
+            Ok(names(&["ctrl", "k"]))
+        );
+    }
+}
